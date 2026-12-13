@@ -1,0 +1,913 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TTS lab – konkatenace vs Pocket TTS</title>
+<!-- GitHub Pages can't send COOP/COEP headers; this service worker adds them (crossOriginIsolated -> wasm threads).
+     No-op where the server already sends them. coi-serviceworker 0.1.7, MIT, Guido Zuidhof. -->
+<script>window.coi = { coepCredentialless: () => true, quiet: true };</script>
+<script src="coi-serviceworker.js"></script>
+<style>
+  :root { --bg:#14161a; --fg:#e8e8e8; --mut:#9aa0a6; --acc:#4fa3ff; --ok:#3fb950; --bad:#f85149; --card:#1e2128; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { position:sticky; top:0; background:var(--bg); border-bottom:1px solid #333; display:flex; z-index:1; }
+  header button { flex:1; padding:12px 4px; background:none; border:0; color:var(--mut); font-size:15px; border-bottom:3px solid transparent; }
+  header button.on { color:var(--fg); border-color:var(--acc); }
+  main { padding:12px; max-width:720px; margin:auto; }
+  section { display:none; } section.on { display:block; }
+  .card { background:var(--card); border-radius:10px; padding:12px; margin:10px 0; }
+  .prompt { font-size:22px; font-weight:600; margin:8px 0 12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button.b { padding:10px 14px; border-radius:8px; border:1px solid #444; background:#2a2e37; color:var(--fg); font-size:16px; }
+  label.b { display:inline-block; cursor:pointer; }
+  button.b.pri { background:var(--acc); border-color:var(--acc); color:#000; font-weight:600; }
+  button.b.rec { background:var(--bad); border-color:var(--bad); color:#fff; }
+  button:disabled { opacity:.4; }
+  .mut { color:var(--mut); font-size:14px; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  .chip { display:inline-block; padding:4px 8px; margin:3px; border-radius:6px; background:#2a2e37; border:1px solid #444; cursor:pointer; }
+  .chip.miss { border-color:var(--bad); color:var(--bad); }
+  .chip.pin { border-color:var(--acc); }
+  .chip.join { border-left:3px solid var(--ok); }
+  .chip.sub { border:1px dashed #f0883e; color:#f0883e; }
+  textarea, input[type=text], input[type=password] { width:100%; background:#0e1013; color:var(--fg); border:1px solid #444; border-radius:8px; padding:8px; font:inherit; }
+  textarea { min-height:220px; }
+  .alt { display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid #333; gap:8px; }
+  .take { border-top:1px solid #333; padding-top:8px; margin-top:8px; }
+  progress { width:100%; }
+</style>
+</head>
+<body>
+<header>
+  <button data-tab="rec" class="on">🎙️ Nahrávání</button>
+  <button data-tab="syn">🔊 Syntéza</button>
+  <button data-tab="ab">⚖️ A/B</button>
+  <button data-tab="data">💾 Data</button>
+</header>
+<main>
+<div id="status" class="mut"></div>
+<progress id="prog" hidden></progress>
+
+<section id="rec" class="on">
+  <div class="card">
+    <div class="row mut"><span id="pNum"></span><span id="stats" style="margin-left:auto"></span></div>
+    <div class="prompt" id="pText"></div>
+    <div class="mut" id="pGain"></div>
+    <div class="row">
+      <button class="b" id="prev">◀</button>
+      <button class="b rec" id="recBtn">● Nahrát</button>
+      <label class="b">📂 Soubor<input type="file" id="file" accept="audio/*" hidden></label>
+      <button class="b" id="next">▶</button>
+      <button class="b" id="nextTodo">Další nenahraná</button>
+      <button class="b pri" id="checkAll" hidden></button>
+    </div>
+  </div>
+  <div id="takes"></div>
+</section>
+
+<section id="syn">
+  <div class="card">
+    <input type="text" id="synText" placeholder="Věta ze slov, která už máš nahraná">
+    <div class="row" style="margin-top:8px">
+      <button class="b pri" id="synBtn">Syntetizovat</button>
+      <button class="b" id="synRand">🎲 Testovací věta</button>
+      <button class="b" id="pocketBtn">Pocket TTS</button>
+    </div>
+    <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="joinF"> Cena spoje podle F0 + spektra (ARTIC); vypnuto = každý spoj stojí stejně</label>
+    <p class="mut">Klepni na slovo a vyber jinou jednotku. Zelený okraj = navazuje na předchozí slovo ve stejné nahrávce (bez spoje). Oranžové = slovo nenahrané, složené z hlásek (difony a delší úseky).</p>
+    <div id="chips"></div>
+    <div id="alts"></div>
+    <div id="synOut" class="mut"></div>
+  </div>
+</section>
+
+<section id="ab">
+  <div class="card">
+    <p class="mut">Slepý test: stejná věta z konkatenace a z Pocket TTS (klonovaného z tvých nahrávek), náhodně jako A a B.</p>
+    <input type="text" id="abText" placeholder="Věta (prázdné = náhodná testovací)">
+    <div class="row" style="margin-top:8px"><button class="b pri" id="abGo">Nové kolo</button></div>
+    <div id="abRound"></div>
+  </div>
+  <div class="card"><b>Skóre</b><div id="tally"></div></div>
+</section>
+
+<section id="data">
+  <div class="card">
+    <b>Věty k nahrání</b> <span class="mut">(jedna na řádek; čísla piš slovy)</span>
+    <textarea id="promptsTa"></textarea>
+    <b>Testovací věty</b> <span class="mut">(nové kombinace nahraných slov)</span>
+    <textarea id="testsTa" style="min-height:120px"></textarea>
+    <div class="row" style="margin-top:8px"><button class="b pri" id="saveP">Uložit</button><button class="b" id="setCov">Sada: pokrytí difonů</button><button class="b" id="setHome">Sada: domácí hlášky</button></div>
+    <p class="mut">Pokrytí difonů: věty z <a href="https://tatoeba.org" style="color:var(--acc)">Tatoeba</a> (CC-BY 2.0 FR), seřazené tak, aby první věty pokryly co nejvíc difonů a další přidávaly nové trifony.</p>
+  </div>
+  <div class="card">
+    <b>Rozpoznávání řeči</b> <span class="mut">(kontrola nahrávek a srozumitelnost v A/B)</span>
+    <div class="row" style="margin-top:6px">
+      <label><input type="radio" name="asr" value="whisper"> Whisper-small v prohlížeči (zdarma, slabší česky)</label>
+      <label><input type="radio" name="asr" value="openai"> OpenAI <code>gpt-transcribe</code> (vlastní API klíč)</label>
+    </div>
+    <div id="keyBox" style="margin-top:6px">
+      <input type="password" id="oaKey" placeholder="sk-… (posílá se jen na api.openai.com)" autocomplete="off">
+      <div class="row" style="margin-top:6px"><label><input type="checkbox" id="oaRemember"> Zapamatovat na tomhle zařízení</label>
+        <button class="b" id="oaSave">Uložit klíč</button><button class="b" id="oaForget">Zapomenout</button></div>
+      <div class="row"><button class="b" id="recheck">Znovu zkontrolovat nepřijaté nahrávky</button></div>
+      <p class="mut">Bez zapamatování klíč zmizí se zavřením karty. Doporučuju samostatný OpenAI projekt s limitem. Nahrávky pak odcházejí k OpenAI.</p>
+    </div>
+  </div>
+  <div class="card">
+    <b>Pocket TTS</b>
+    <p class="mut">Běží v prohlížeči: poprvé stáhne ~213 MB, pak je v cache. Pocket TTS (Kyutai, CC-BY 4.0), český model vvolhejn/pocket-tts-czech (CC-BY 4.0), ONNX port a runtime
+      thewh1teagle/pocket-tts-onnx (CC-BY 4.0). Klon hlasu z ~15 s tvých nahrávek.</p>
+  </div>
+  <div class="card">
+    <b>Reference pro Pocket TTS</b>
+    <p class="mut">Pocket dostane tvoje přijaté nahrávky slepené do ~<span id="refSec"></span> s.</p>
+    <div class="row"><button class="b" id="refPlay">▶ Přehrát referenci</button></div>
+  </div>
+  <div class="card">
+    <b>Záloha</b> <span class="mut">Nahrávky jsou jen v tomhle prohlížeči.</span>
+    <div class="row" style="margin-top:8px">
+      <button class="b" id="exp">⬇ Export</button>
+      <label class="b">⬆ Import<input type="file" id="imp" accept=".json" hidden></label>
+      <button class="b" id="wipe">Smazat vše</button>
+    </div>
+  </div>
+</section>
+</main>
+
+<script type="module">
+import { sentencePhones, units as phUnits, ROMAN } from "./g2p.js";
+const SR = 24000;                       // stored/synth sample rate (= Pocket TTS output)
+const ASR_MODEL = "onnx-community/whisper-small_timestamped";
+const REF_SECONDS = 15;                 // Pocket voice reference. Tested 2026-12-13: 6-20 s fine, 30 s drops words, 60 s babbles
+                                        // (it is a prompt, not fine-tuning; the "1 min" of Lehečka et al. TSD 2024 was fine-tuning)
+const G2PV = 2;                         // bump when g2p.js changes: takes get re-aligned
+const CER_OK = 0.15;                    // take accepted when Whisper's letters match the prompt this well
+const DEF_PROMPTS = `Dobré ráno, venku je pět stupňů a zataženo.
+Teplota v obýváku je dvacet jedna stupňů.
+V ložnici je devatenáct stupňů.
+Zapínám topení v obýváku.
+Vypínám topení v ložnici.
+Zapínám světlo v kuchyni.
+Vypínám světlo na chodbě.
+Pračka právě dokončila praní.
+Myčka právě dokončila mytí.
+Někdo zvoní u branky.
+Pozor, venku začíná pršet.
+Baterie je nabitá na osmdesát procent.
+Auto je nabité na šedesát procent.
+Garážová vrata jsou otevřená.
+Okno v ložnici je otevřené.
+Dveře na terasu jsou zavřené.
+Venku je dvacet stupňů a slunečno.
+Zítra bude pršet a bude zima.
+Za deset minut odjíždí autobus.
+Elektřina je teď levná.
+Elektřina je teď drahá, vypínám bojler.
+Zapínám bojler, přebytek ze slunce je velký.
+Dobrou noc, zamykám dveře.
+V kuchyni je dvacet dva stupňů.
+Na chodbě je tma, zapínám světlo.
+Teplota venku je minus tři stupně.
+Pračka bude hotová za třicet minut.
+Auto se nabíjí, hotovo bude za dvě hodiny.
+Baterie je prázdná.
+Vrata se zavírají.`;
+const DEF_TESTS = `Teplota v kuchyni je dvacet stupňů.
+Zapínám světlo v ložnici.
+Vypínám topení v kuchyni.
+Venku je dvacet jedna stupňů a zataženo.
+Myčka bude hotová za deset minut.
+Okno v kuchyni je otevřené.
+Baterie je nabitá na šedesát procent.
+Dobré ráno, elektřina je teď levná.
+Dveře na chodbě jsou zavřené.
+Pozor, garážová vrata jsou otevřená.`;
+
+const $ = id => document.getElementById(id);
+const lines = s => s.split("\n").map(x => x.trim()).filter(Boolean);
+// Default set: Tatoeba sentences ordered for diphone, then triphone coverage (scripts/tts-lab/select_prompts.mjs)
+const COV = await (await fetch("prompts-cs.json")).json();
+const PRESETS = { cov: [COV.prompts.join("\n"), COV.tests.join("\n")], home: [DEF_PROMPTS, DEF_TESTS] };
+let prompts = lines(localStorage.prompts || PRESETS.cov[0]), tests = lines(localStorage.tests || PRESETS.cov[1]);
+let cur = +localStorage.cur || 0, takes = [];
+let ac;
+const ctx = () => ac ||= new AudioContext();
+
+// Chrome's "Desktop site" mode lays out at ~980px even on phones: zoom back on touch phones.
+function fitPhone() {
+  const z = innerWidth > 700 && screen.width < 600 && matchMedia("(pointer: coarse)").matches ? innerWidth / screen.width : 1;
+  document.documentElement.style.zoom = z === 1 ? "" : z;
+}
+fitPhone(); addEventListener("resize", fitPhone);
+
+const status = (t, cls = "") => { $("status").textContent = t; $("status").className = "mut " + cls; };
+
+// ---------- IndexedDB (one store of takes; audio kept as Float32Array @ SR) ----------
+const dbp = new Promise((res, rej) => {
+  const r = indexedDB.open("ttslab", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("takes", { keyPath: "id" });
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+async function tx(mode, fn) {
+  const db = await dbp;
+  return new Promise((res, rej) => {
+    const t = db.transaction("takes", mode), s = t.objectStore("takes"), r = fn(s);
+    t.oncomplete = () => res(r?.result); t.onerror = () => rej(t.error);
+  });
+}
+const dbAll = () => tx("readonly", s => s.getAll());
+const dbPut = take => tx("readwrite", s => s.put(take));
+const dbDel = id => tx("readwrite", s => s.delete(id));
+
+// ---------- audio helpers ----------
+async function resample(x, from, to) {
+  if (from === to) return x;
+  const oc = new OfflineAudioContext(1, Math.ceil(x.length * to / from), to);
+  const b = oc.createBuffer(1, x.length, from); b.copyToChannel(x, 0);
+  const s = oc.createBufferSource(); s.buffer = b; s.connect(oc.destination); s.start();
+  return (await oc.startRendering()).getChannelData(0).slice();
+}
+async function decode(arrayBuf) {
+  const b = await ctx().decodeAudioData(arrayBuf);
+  const x = b.getChannelData(0);
+  return resample(x, b.sampleRate, SR);
+}
+let playing;
+function play(x, sr = SR) {
+  playing?.stop();
+  const b = ctx().createBuffer(1, x.length, sr); b.copyToChannel(x, 0);
+  const s = ctx().createBufferSource(); s.buffer = b; s.connect(ctx().destination); s.start();
+  playing = s;
+  return new Promise(r => s.onended = r);
+}
+const seg = (x, s, e) => x.subarray(Math.max(0, Math.round(s * SR)), Math.min(x.length, Math.round(e * SR)));
+function wav(x, sr = SR) {
+  const v = new DataView(new ArrayBuffer(44 + x.length * 2)), w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, "RIFF"); v.setUint32(4, 36 + x.length * 2, true); w(8, "WAVEfmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, x.length * 2, true);
+  x.forEach((s, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+  return new Uint8Array(v.buffer);
+}
+const b64 = u8 => { let s = ""; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode(...u8.subarray(i, i + 32768)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const rms = x => Math.sqrt(x.reduce((a, v) => a + v * v, 0) / Math.max(1, x.length));
+
+// ---------- text ----------
+const norm = w => w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+// p = phrase type after the word: "." statement, "?" question, "," unterminated, "" mid-phrase
+const tokens = text => text.split(/\s+/).map(t => ({ w: norm(t), raw: t, p: /\?["“”]?$/.test(t) ? "?" : /[.!]["“”]?$/.test(t) ? "." : /[,;:–-]$/.test(t) ? "," : "" })).filter(t => t.w);
+const ONES = "nula jedna dva tři čtyři pět šest sedm osm devět deset jedenáct dvanáct třináct čtrnáct patnáct šestnáct sedmnáct osmnáct devatenáct".split(" ");
+const TENS = "- - dvacet třicet čtyřicet padesát šedesát sedmdesát osmdesát devadesát".split(" ");
+function czNum(n) {   // ponytail: 0–999 only, Whisper writes "21" for "dvacet jedna"
+  if (n < 20) return ONES[n];
+  if (n < 100) return TENS[Math.floor(n / 10)] + (n % 10 ? " " + ONES[n % 10] : "");
+  if (n < 1000) { const h = Math.floor(n / 100), r = n % 100;
+    return (h === 1 ? "sto" : h === 2 ? "dvě stě" : h < 5 ? ONES[h] + " sta" : ONES[h] + " set") + (r ? " " + czNum(r) : ""); }
+  return String(n);
+}
+// Whisper text -> letters; numbers expanded ("21" -> "dvacet jedna"), "%" -> "procent"
+const asrLetters = text => text.split(/\s+/).flatMap(t => /\d/.test(t) ? czNum(+t.replace(/\D/g, "")).split(" ").concat(t.includes("%") ? ["procent"] : []) : [norm(t)]).join("");
+function lev(a, b) {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = row;
+  }
+  return prev[b.length];
+}
+// CER over letters with spaces removed: Whisper-small splits/merges Czech words ("to pení", "vložnici")
+const cerOf = (text, asrText) => { const P = tokens(text).map(x => x.w).join(""); return lev(P, asrLetters(asrText)) / Math.max(1, P.length); };
+
+// ---------- models (transformers.js, all in the browser; downloaded once, then cached) ----------
+const TJS = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
+const ALIGN_MODEL = "onnx-community/mms-300m-1130-forced-aligner-ONNX";
+const files = {};
+const progress = e => { if (e.status !== "progress") return; files[e.file] = [e.loaded, e.total];
+  const v = Object.values(files), l = v.reduce((a, x) => a + x[0], 0), T = v.reduce((a, x) => a + x[1], 0);
+  $("prog").hidden = l >= T; $("prog").value = l / T;
+  status(`Stahuji modely (jednou, pak jsou v cache): ${(l / 1e6).toFixed(0)}/${(T / 1e6).toFixed(0)} MB`); };
+let asrP, alP;
+const getAsr = () => asrP ||= import(TJS).then(T => T.pipeline("automatic-speech-recognition", ASR_MODEL, { dtype: "q8", device: "wasm", progress_callback: progress }))
+  .catch(e => { asrP = null; throw e; });
+const getAligner = () => alP ||= import(TJS).then(async T => ({
+  model: await T.AutoModelForCTC.from_pretrained(ALIGN_MODEL, { dtype: "q8", device: "wasm", progress_callback: progress }),
+  proc: await T.AutoProcessor.from_pretrained(ALIGN_MODEL, { progress_callback: progress }),
+  vocab: await (await fetch(`https://huggingface.co/${ALIGN_MODEL}/resolve/main/vocab.json`)).json() })).catch(e => { alP = null; throw e; });
+let q = Promise.resolve();   // one model run at a time
+const serial = fn => q = q.then(fn, fn);
+// ASR backend: Whisper in the browser, or OpenAI with the user's own key (BYOK, same pattern as the ATC trainer).
+// The key is session-only unless "remember" is ticked; it goes only to api.openai.com (CORS allowed).
+const OA_MODEL = "gpt-transcribe", KEY = "ttslab.openaiKey";
+const getKey = () => sessionStorage.getItem(KEY) || localStorage.getItem(KEY) || "";
+const asrMode = () => localStorage.asr === "openai" && getKey() ? "openai" : "whisper";
+const asrName = () => asrMode() === "openai" ? OA_MODEL : "Whisper";
+async function openaiTranscribe(x) {
+  const fd = new FormData();
+  fd.append("file", new Blob([wav(await resample(x, SR, 16000), 16000)], { type: "audio/wav" }), "take.wav");
+  fd.append("model", OA_MODEL); fd.append("language", "cs");   // no prompt: it must hear what was said, not what should be
+  const r = await fetch("https://api.openai.com/v1/audio/transcriptions", { method: "POST", headers: { Authorization: `Bearer ${getKey()}` }, body: fd });
+  if (!r.ok) throw new Error(`OpenAI ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return { text: (await r.json()).text };
+}
+const transcribe = x => asrMode() === "openai" ? openaiTranscribe(x)
+  : serial(async () => (await getAsr())(await resample(x, SR, 16000), { language: "czech", task: "transcribe" }));
+
+// CTC forced alignment (MMS, romanised letters) on the G2P phones: Viterbi over "stay (blank/repeat) or advance".
+// Returns word and phone times; a phone runs from its first letter's frame to the next phone's first frame.
+const forcedAlign = (x, toks) => serial(async () => {
+  const { model, proc, vocab } = await getAligner();
+  const x16 = await resample(x, SR, 16000);
+  const { logits } = await model(await proc(x16));
+  const [, T, V] = logits.dims, L = logits.data, dt = x16.length / 16000 / T;
+  const lp = new Float32Array(T * V);   // log-softmax per frame
+  for (let t = 0; t < T; t++) { let m = -Infinity, z = 0;
+    for (let v = 0; v < V; v++) m = Math.max(m, L[t * V + v]);
+    for (let v = 0; v < V; v++) z += Math.exp(L[t * V + v] - m);
+    for (let v = 0; v < V; v++) lp[t * V + v] = L[t * V + v] - m - Math.log(z); }
+  const ph = [];
+  sentencePhones(toks.map(t => t.raw)).forEach((ps, k) => ps.forEach(p => ph.push({ p, k })));
+  const ids = [], owner = [], blank = vocab["<blank>"];
+  ph.forEach((q, i) => [...(q.p === "?" ? "" : ROMAN[q.p] || q.p)].forEach(c => { ids.push(vocab[c]); owner.push(i); }));
+  const J = ids.length;
+  if (!J || T < J) throw new Error("nahrávka je kratší než text");
+  let dp = new Float64Array(J + 1).fill(-Infinity); dp[0] = 0;
+  const bt = new Uint8Array(T * (J + 1));   // 0 stay-blank, 1 stay-letter, 2 advance
+  for (let t = 0; t < T; t++) {
+    const nd = new Float64Array(J + 1).fill(-Infinity), o = t * V;
+    for (let j = 0; j <= J; j++) {
+      const sb = dp[j] + lp[o + blank], sl = j ? dp[j] + lp[o + ids[j - 1]] : -Infinity, ad = j ? dp[j - 1] + lp[o + ids[j - 1]] : -Infinity;
+      const m = Math.max(sb, sl, ad); nd[j] = m; bt[t * (J + 1) + j] = m === ad ? 2 : m === sl ? 1 : 0;
+    }
+    dp = nd;
+  }
+  const fP = new Array(ph.length).fill(null), lP = new Array(ph.length).fill(null), lpS = new Float64Array(ph.length), lpN = new Uint16Array(ph.length);
+  for (let t = T - 1, j = J; t >= 0; t--) {   // backtrack: frames where each phone's letters fire
+    const b = bt[t * (J + 1) + j];
+    if (b && j) { const i = owner[j - 1]; fP[i] = t; lP[i] ??= t; lpS[i] += lp[t * V + ids[j - 1]]; lpN[i]++; }
+    if (b === 2) j--;
+  }
+  // glottal stops have no letter: give them the ~30 ms before the vowel's first frame
+  for (let i = ph.length - 1; i >= 0; i--) if (fP[i] === null) {
+    const nx = fP[i + 1] ?? T - 1, pv = i ? (lP[i - 1] ?? 0) + 1 : 0;
+    fP[i] = Math.max(pv, nx - Math.round(0.03 / dt)); lP[i] = Math.max(fP[i], nx - 1);
+  }
+  const first = [], last = [];
+  toks.forEach((_, k) => { const i = ph.findIndex(q => q.k === k), l = ph.findLastIndex(q => q.k === k);
+    first[k] = i < 0 ? (last[k - 1] ?? 0) : fP[i]; last[k] = l < 0 ? first[k] : lP[l]; });
+  // word k runs from its first letter to just before word k+1's first letter, unless there's a pause between them
+  const words = toks.map((tk, k) => {
+    const nx = k + 1 < toks.length ? first[k + 1] : null;
+    const e = nx != null && (nx - last[k]) * dt < 0.25 ? nx - 1 : last[k] + Math.round(0.12 / dt);
+    return { ...tk, s: Math.max(0, first[k] * dt - 0.03), e: Math.min(x16.length / 16000, (e + 1) * dt) };
+  });
+  const phones = ph.map((q, i) => ({ p: q.p, k: q.k, s: fP[i] * dt, e: (i + 1 < ph.length && ph[i + 1].k === q.k ? fP[i + 1] : lP[i] + 1) * dt,
+    lp: lpN[i] ? lpS[i] / lpN[i] : null }));
+  return { words, phones };
+});
+// Phones of each word start/end exactly where the (snapped) word does.
+function fitPhones(phones, words) {
+  for (const p of phones) { const w = words[p.k]; p.s = Math.min(Math.max(p.s, w.s), w.e); p.e = Math.min(Math.max(p.e, p.s), w.e); }
+  words.forEach((w, k) => { const ps = phones.filter(p => p.k === k); if (ps.length) { ps[0].s = w.s; ps.at(-1).e = w.e; } });
+  return phones;
+}
+// Nudge each cut to the quietest 10 ms frame within ±40 ms.
+function snap(words, x) {
+  const F = SR / 100, en = Float32Array.from({ length: Math.ceil(x.length / F) }, (_, k) => rms(x.subarray(k * F, (k + 1) * F)));
+  const qz = t => { const c = Math.round(t * 100); let best = Math.min(Math.max(c, 0), en.length - 1);
+    for (let k = Math.max(0, c - 4); k <= Math.min(en.length - 1, c + 4); k++) if (en[k] < en[best] - 1e-6) best = k;
+    return best / 100; };
+  for (const w of words) { w.s = qz(w.s); w.e = Math.max(w.s + 0.05, qz(w.e)); }
+  for (let k = 1; k < words.length; k++) if (words[k].s < words[k - 1].e) words[k].s = words[k - 1].e = (words[k].s + words[k - 1].e) / 2;
+  return words;
+}
+
+// ---------- acoustic features for join costs: 10 ms hop; log energy, F0 (autocorrelation at 8 kHz), 12 MFCC ----------
+// ARTIC's join cost = z-scored energy + F0 + 12-MFCC distance; F0 was the best predictor of audible joins
+// (Matoušek, Tihelka & Legát, SSW8 2013).
+const HOP = SR / 100, WIN = 512, CTR = WIN / 2 / SR;
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; } }
+  for (let len = 2; len <= n; len <<= 1) {
+    const a = -2 * Math.PI / len, wr = Math.cos(a), wi = Math.sin(a), h = len >> 1;
+    for (let i = 0; i < n; i += len) { let cr = 1, ci = 0;
+      for (let k = 0; k < h; k++) {
+        const p = i + k, q = p + h, vr = re[q] * cr - im[q] * ci, vi = re[q] * ci + im[q] * cr;
+        re[q] = re[p] - vr; im[q] = im[p] - vi; re[p] += vr; im[p] += vi;
+        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+      } }
+  }
+}
+const HANN = Float32Array.from({ length: WIN }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (WIN - 1)));
+const MEL = (() => { const nb = 26, mel = f => 2595 * Math.log10(1 + f / 700), inv = m => 700 * (10 ** (m / 2595) - 1);
+  const pt = Array.from({ length: nb + 2 }, (_, i) => inv(mel(60) + i * (mel(8000) - mel(60)) / (nb + 1)) * WIN / SR);
+  return Array.from({ length: nb }, (_, b) => Float32Array.from({ length: WIN / 2 }, (_, k) =>
+    Math.max(0, Math.min((k - pt[b]) / (pt[b + 1] - pt[b]), (pt[b + 2] - k) / (pt[b + 2] - pt[b + 1]))))); })();
+function feats(x) {
+  const n = Math.max(1, Math.floor((x.length - WIN) / HOP) + 1), E = new Float32Array(n), F0 = new Float32Array(n), M = new Float32Array(n * 12);
+  const re = new Float32Array(WIN), im = new Float32Array(WIN), lm = new Float32Array(26);
+  const x8 = Float32Array.from({ length: Math.floor(x.length / 3) }, (_, i) => (x[3 * i] + (x[3 * i + 1] || 0) + (x[3 * i + 2] || 0)) / 3);
+  for (let f = 0; f < n; f++) {
+    const o = f * HOP; let e = 0;
+    for (let i = 0; i < WIN; i++) { const v = x[o + i] || 0; e += v * v; re[i] = v * HANN[i]; im[i] = 0; }
+    E[f] = Math.log(e / WIN + 1e-10);
+    fft(re, im);
+    for (let b = 0; b < 26; b++) { let a = 0; const w = MEL[b]; for (let k = 0; k < WIN / 2; k++) if (w[k]) a += w[k] * (re[k] * re[k] + im[k] * im[k]); lm[b] = Math.log(a + 1e-10); }
+    for (let c = 1; c <= 12; c++) { let a = 0; for (let b = 0; b < 26; b++) a += lm[b] * Math.cos(Math.PI * c * (b + 0.5) / 26); M[f * 12 + c - 1] = a; }
+  }
+  const eMax = Math.max(...E);
+  for (let f = 0; f < n; f++) {   // F0: normalised autocorrelation, 70-400 Hz, 30 ms window
+    if (E[f] < eMax - 7) continue;
+    const st = Math.round((f * 0.01 + CTR - 0.015) * 8000);
+    if (st < 0 || st + 240 + 115 > x8.length) continue;
+    let best = 0, bl = 0;
+    for (let l = 20; l <= 115; l++) { let r = 0, a = 0, b = 0;
+      for (let i = 0; i < 240; i++) { const u = x8[st + i], v = x8[st + i + l]; r += u * v; a += u * u; b += v * v; }
+      r /= Math.sqrt(a * b) + 1e-12; if (r > best) { best = r; bl = l; } }
+    if (best > 0.6) F0[f] = 8000 / bl;
+  }
+  return { E, F0, M, n };
+}
+let normCache;
+function featNorm() {   // spread of each feature over all usable takes, to z-score join differences
+  const U = usable().filter(t => t.feat);
+  if (normCache?.n === U.length) return normCache;
+  const E = [], F = [], M = []; let mm = new Float64Array(12), cnt = 0;
+  for (const t of U) for (let f = 0; f < t.feat.n; f++) { E.push(t.feat.E[f]); if (t.feat.F0[f]) F.push(12 * Math.log2(t.feat.F0[f]));
+    for (let c = 0; c < 12; c++) mm[c] += t.feat.M[f * 12 + c]; cnt++; }
+  mm = mm.map(v => v / Math.max(1, cnt));
+  let sm = 0; for (const t of U) for (let f = 0; f < t.feat.n; f++) for (let c = 0; c < 12; c++) sm += (t.feat.M[f * 12 + c] - mm[c]) ** 2;
+  const sd = a => { const m = a.reduce((p, q) => p + q, 0) / Math.max(1, a.length); return Math.sqrt(a.reduce((p, q) => p + (q - m) ** 2, 0) / Math.max(1, a.length)) || 1; };
+  return normCache = { n: U.length, E: sd(E), F: sd(F), M: Math.sqrt(sm / Math.max(1, cnt)) || 1 };
+}
+// Join mismatch between the end of A (time ta) and the start of B (time tb): mean of z-scored |ΔE|, |ΔF0| in
+// semitones (only if both voiced; a voiced/unvoiced clash counts 1.5) and the MFCC distance, each capped at 3.
+function joinZ(A, ta, B, tb) {
+  if (!A.feat || !B.feat || localStorage.joinF === "0") return 0;
+  const N = featNorm(), fr = (t, X, d) => Math.min(X.feat.n - 1, Math.max(0, Math.round((t + d - CTR) * 100)));
+  const a = fr(ta, A, -0.015), b = fr(tb, B, 0.015), Fa = A.feat.F0[a], Fb = B.feat.F0[b];
+  let dm = 0; for (let c = 0; c < 12; c++) dm += (A.feat.M[a * 12 + c] - B.feat.M[b * 12 + c]) ** 2;
+  const zE = Math.min(3, Math.abs(A.feat.E[a] - B.feat.E[b]) / N.E), zM = Math.min(3, Math.sqrt(dm) / N.M);
+  const zF = Fa && Fb ? Math.min(3, Math.abs(12 * Math.log2(Fa / Fb)) / N.F) : Fa || Fb ? 1.5 : 0;
+  return (zE + zF + zM) / 3;
+}
+// Suspicious word units (likely misaligned or misread): per phone type z-score log duration and the CTC
+// log-prob; flag a word when >= 2 of 3 detectors fire (voting anomaly detector, Matoušek & Tihelka IS 2016).
+let outCache;
+function outliers() {
+  const U = usable();
+  if (outCache?.n === U.length) return outCache.set;
+  const st = {}, set = new Set();
+  for (const t of U) for (const p of t.phones) { const s = st[p.p] ||= { d: [], l: [] }; s.d.push(Math.log(p.e - p.s + 1e-3)); if (p.lp != null) s.l.push(p.lp); }
+  const ms = a => { const m = a.reduce((x, y) => x + y, 0) / a.length; return [m, Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length) || 1]; };
+  for (const k in st) { st[k].D = ms(st[k].d); st[k].L = st[k].l.length ? ms(st[k].l) : null; }
+  if (U.length >= 20) for (const t of U) t.words.forEach((w, k) => {
+    const ps = t.phones.filter(p => p.k === k && st[p.p].d.length >= 5);
+    if (!ps.length) return;
+    const zd = Math.max(...ps.map(p => Math.abs(Math.log(p.e - p.s + 1e-3) - st[p.p].D[0]) / st[p.p].D[1]));
+    const zl = Math.min(...ps.map(p => p.lp != null && st[p.p].L ? (p.lp - st[p.p].L[0]) / st[p.p].L[1] : 0));
+    const short = ps.filter(p => p.e - p.s <= 0.021).length / ps.length;
+    if ((zd > 2.5) + (zl < -2.5) + (short > 0.3) >= 2) set.add(t.id + ":" + k);
+  });
+  outCache = { n: U.length, set };
+  return set;
+}
+
+// ---------- takes: aligned right after recording, checked by ASR later in one batch ----------
+async function addTake(pi, audio) {
+  const take = { id: Date.now() + "-" + Math.random().toString(36).slice(2, 6), pi, text: prompts[pi], audio, state: "new" };
+  takes.push(take); await dbPut(take); renderRec();
+  await align(take);
+}
+async function align(take) {
+  try {
+    const { words, phones } = await forcedAlign(take.audio, tokens(take.text));
+    take.words = snap(words, take.audio); take.phones = fitPhones(phones, take.words);
+    take.feat = feats(take.audio); take.g2pv = G2PV; outCache = null;
+  } catch (e) { take.state = "bad"; take.asr = "chyba zarovnání: " + e.message; status("Zarovnání selhalo: " + e.message, "bad"); }
+  await dbPut(take); renderRec();
+}
+async function check(take) {
+  try {
+    const out = await transcribe(take.audio);
+    take.asr = out.text.trim(); take.asrBy = asrName(); take.cer = cerOf(take.text, take.asr);
+    take.state = take.cer <= CER_OK ? "ok" : "bad";
+  } catch (e) { take.asr = "chyba: " + e.message; }   // stays "new", can be retried
+  await dbPut(take); renderRec();
+}
+$("checkAll").onclick = async () => {
+  const list = takes.filter(t => t.state === "new" && t.words), n = list.length; let done = 0;
+  $("checkAll").disabled = true;
+  const worker = async () => { while (list.length) { await check(list.shift()); status(`${asrName()}: zkontrolováno ${++done}/${n}…`); } };
+  await Promise.all(Array.from({ length: asrMode() === "openai" ? 4 : 1 }, worker));
+  $("checkAll").disabled = false;
+  const bad = takes.filter(t => t.state === "bad").length;
+  status(bad ? `Hotovo. ${bad} nahrávek nesedí s textem – „Další nenahraná“ tě k nim dovede.` : "Hotovo, vše sedí ✓", bad ? "bad" : "ok");
+};
+
+let rec;
+$("recBtn").onclick = async () => {
+  if (rec) return rec.stop();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const chunks = [], pi = cur;
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = e => chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop()); rec = null;
+      $("recBtn").textContent = "● Nahrát";
+      const audio = await decode(await new Blob(chunks).arrayBuffer());
+      addTake(pi, audio); goNextTodo();   // straight on to the next sentence; alignment runs in the background
+    };
+    rec.start(); $("recBtn").textContent = "■ Stop"; ctx().resume();
+  } catch (e) { status("Mikrofon: " + e.message, "bad"); }
+};
+$("file").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (f) addTake(cur, await decode(await f.arrayBuffer()));
+};
+// usable for synthesis: aligned and not rejected (unchecked takes count; the ASR check comes at the end)
+const usable = () => takes.filter(t => t.state !== "bad" && t.words && t.phones);
+const haveDiphones = () => new Set(usable().flatMap(t => { const p = ["_", ...t.phones.map(x => x.p), "_"]; return p.slice(1).map((x, i) => p[i] + x); }));
+let allDiCache;
+const allDiphones = () => allDiCache?.key === prompts ? allDiCache.set : (allDiCache = { key: prompts, set: new Set(prompts.flatMap(p => phUnits(p.split(/\s+/), 2))) }).set;
+function renderRec() {
+  cur = Math.max(0, Math.min(cur, prompts.length - 1)); localStorage.cur = cur;
+  const done = recorded(), have = haveDiphones(), all = allDiphones();
+  const gain = new Set(phUnits(prompts[cur].split(/\s+/), 2).filter(u => !have.has(u))).size;
+  $("pNum").textContent = `Věta ${cur + 1}/${prompts.length}`;
+  $("stats").textContent = `hotovo ${prompts.filter(p => done.has(p)).length}/${prompts.length} · difony ${[...all].filter(u => have.has(u)).length}/${all.size}`;
+  $("pText").textContent = prompts[cur];
+  $("pGain").textContent = gain ? `+${gain} nových difonů` : "difony už máš, přidá jen trifony a slova";
+  const nNew = takes.filter(t => t.state === "new" && t.words).length;
+  $("checkAll").hidden = !nNew; $("checkAll").textContent = `✓ Zkontrolovat (${nNew})`;
+  const mine = takes.filter(t => t.text === prompts[cur]);
+  $("takes").innerHTML = "";
+  for (const t of mine) {
+    const d = document.createElement("div"); d.className = "card";
+    d.innerHTML = `<div class="row"><b class="${t.state === "ok" ? "ok" : t.state === "bad" ? "bad" : ""}">${t.state === "ok" ? "✓ přijato" : t.state === "bad" ? "✗ nesedí" : t.words ? "● nezkontrolováno" : "⏳ zarovnávám…"}</b>
+      <span class="mut">${(t.audio.length / SR).toFixed(1)} s${t.cer != null ? ` · CER ${(t.cer * 100).toFixed(0)} %` : ""}</span></div>
+      ${t.asr ? `<div class="mut">${t.asrBy ?? "ASR"}: ${t.asr}</div>` : ""}<div class="w"></div>
+      <div class="row" style="margin-top:6px"><button class="b" data-a="play">▶</button>
+      ${t.state === "bad" && t.words ? '<button class="b" data-a="acc">Přijmout ručně</button>' : ""}
+      <button class="b" data-a="del">🗑</button></div>`;
+    const fl = outliers();
+    (t.words || []).forEach((w, k) => {
+      const c = document.createElement("span"), bad = fl.has(t.id + ":" + k); c.className = "chip"; c.textContent = (bad ? "⚠ " : "") + w.raw;
+      c.title = bad ? "podezřelé zarovnání (délky hlásek / skóre), syntéza se mu vyhýbá" : `${w.s.toFixed(2)}–${w.e.toFixed(2)} s`; c.onclick = () => play(seg(t.audio, w.s, w.e));
+      d.querySelector(".w").append(c);
+    });
+    d.querySelector("[data-a=play]").onclick = () => play(t.audio);
+    d.querySelector("[data-a=del]").onclick = async () => { await dbDel(t.id); takes = takes.filter(x => x !== t); renderRec(); };
+    const a = d.querySelector("[data-a=acc]"); if (a) a.onclick = async () => { t.state = "ok"; await dbPut(t); renderRec(); };
+    $("takes").append(d);
+  }
+}
+$("prev").onclick = () => { cur--; renderRec(); };
+$("next").onclick = () => { cur++; renderRec(); };
+const recorded = () => new Set(takes.filter(t => t.state !== "bad").map(t => t.text));
+function goNextTodo() {
+  const done = recorded();
+  const k = prompts.findIndex((p, i) => i > cur && !done.has(p)), k0 = prompts.findIndex(p => !done.has(p));
+  cur = k >= 0 ? k : k0 >= 0 ? k0 : cur; renderRec();
+}
+$("nextTodo").onclick = goNextTodo;
+
+// ---------- concatenative synthesis (unit selection over words) ----------
+function inventory() {
+  const inv = new Map(), flags = outliers();
+  for (const t of usable()) t.words.forEach((w, i) => {
+    const last = i === t.words.length - 1;
+    const u = { take: t, i, w: w.w, s: w.s, e: w.e, ptype: w.p || (last ? "." : ""), flag: flags.has(t.id + ":" + i) };
+    inv.has(w.w) ? inv.get(w.w).push(u) : inv.set(w.w, [u]);
+  });
+  return inv;
+}
+const GAP = { gap: true };
+const cont = (a, b) => !!a.take && !a.sub && !b.sub && a.take === b.take && b.i === a.i + 1;
+// Target cost, prosodeme-style (Tihelka, IS 2005): the phrase type (. ? ,) only matters for a phrase's last word;
+// mid-phrase all positions are equal, but a phrase-final unit there brings final lengthening (Jůzová et al., TSD 2017).
+const tcost = (t, k, n, u) => {
+  if (u.gap || u.sub) return 0;
+  const want = t.p || (k === n - 1 ? "." : "");
+  return (u.flag ? 2 : 0) + (want ? (u.ptype === want ? 0 : 1) : (u.ptype ? 0.7 : 0));
+};
+const edgeOf = (u, end) => u.sub ? (end ? u.chunks.findLast(c => !c.gap) : u.chunks.find(c => !c.gap)) : u;
+const jcost = (a, b) => {
+  if (a.gap || b.gap || cont(a, b)) return 0;
+  const A = edgeOf(a, true), B = edgeOf(b, false);
+  return 1 + (A && B ? joinZ(A.take, A.e, B.take, B.s) : 0);
+};
+// All usable takes' phones as one string (one char per phone), so any phone sequence is one indexOf away.
+function phoneIndex() {
+  let str = ""; const at = [];
+  for (const t of usable()) { t.phones.forEach((p, i) => { str += p.p; at.push([t, i]); }); str += "|"; at.push(null); }
+  return { str, at };
+}
+// Subword fallback for a word with no recording: cover its phones P with the longest recorded phone sequences.
+// Boundaries: 2j = edge before phone j, 2j+1 = middle of phone j. Joins in the middle of a shared phone are
+// diphone-style (cost 1); a join on a phone edge (that diphone was never recorded) costs 3; a phone never
+// recorded at all becomes a short silence (cost 10).
+const READABLE = { A: "á", E: "é", I: "í", O: "ó", U: "ú", T: "ť", D: "ď", N: "ň", C: "č", S: "š", Z: "ž", R: "ř", x: "ch", G: "dž" };
+function subword(P, idx) {
+  const n = P.length, B = 2 * n + 1, cost = new Array(B).fill(Infinity), back = new Array(B).fill(null);
+  if (!n) return [];
+  cost[0] = 0;
+  const mid = p => (p.s + p.e) / 2;
+  for (let a = 0; a < B - 1; a++) {
+    if (cost[a] === Infinity) continue;
+    const i0 = a >> 1, hard = a % 2 === 0 && a > 0 ? 2 : 0;
+    for (let b = a + 1; b < B; b++) {
+      const i1 = b % 2 ? b >> 1 : (b >> 1) - 1;
+      if (i1 < i0 || (a % 2 && b % 2 && i1 === i0)) continue;
+      const pos = idx.str.indexOf(P.slice(i0, i1 + 1).join(""));
+      if (pos < 0) break;   // a longer sequence won't be there either
+      const c = cost[a] + 1 + hard;
+      if (c < cost[b]) { cost[b] = c; back[b] = { a, i0, i1, pos }; }
+    }
+    if (a % 2 === 0 && cost[a] + 10 < cost[a + 2]) { cost[a + 2] = cost[a] + 10; back[a + 2] = { a, i0, i1: i0, gap: true }; }
+  }
+  const steps = [];
+  for (let b = B - 1; b > 0; b = back[b].a) steps.unshift({ b, ...back[b] });
+  // the segmentation is fixed; now pick, left to right, the occurrence of each chunk with the smoothest join to the
+  // previous one, preferring a word-final source only for the word's last chunk (last-syllable lengthening)
+  const chunks = []; let prev = null;
+  for (const { a, b, i0, i1, gap } of steps) {
+    const label = P.slice(i0, i1 + 1).map(p => READABLE[p] ?? p).join("");
+    if (gap) { chunks.push({ gap: true, label }); prev = null; continue; }
+    const seq = P.slice(i0, i1 + 1).join(""), atEnd = b === B - 1;
+    let best = null, bc = Infinity;
+    for (let pos = idx.str.indexOf(seq), n = 0; pos >= 0 && n < 40; pos = idx.str.indexOf(seq, pos + 1), n++) {
+      const [t, i] = idx.at[pos], ps = t.phones[i], pe = t.phones[i + i1 - i0];
+      const s0 = a % 2 ? mid(ps) : ps.s, e0 = b % 2 ? mid(pe) : pe.e, fin = t.phones[i + i1 - i0 + 1]?.k !== pe.k;
+      const c = (prev ? joinZ(prev.take, prev.e, t, s0) : 0) + (atEnd !== fin ? 0.5 : 0);
+      if (c < bc) { bc = c; best = { take: t, s: s0, e: e0, label }; }
+    }
+    chunks.push(best); prev = best;
+  }
+  return chunks;
+}
+// Viterbi over words; pins[k] forces a unit at slot k; unrecorded words fall back to subword units
+function select(toks, inv, pins = {}) {
+  let idx, per;
+  const sub = k => { idx ??= phoneIndex(); per ??= sentencePhones(toks.map(t => t.raw));
+    const chunks = subword(per[k], idx); return chunks.length && chunks.some(c => !c.gap) ? { sub: true, chunks } : GAP; };
+  const C = toks.map((t, k) => pins[k] ? [pins[k]] : inv.get(t.w) || [sub(k)]), n = toks.length;
+  if (!n) return [];
+  let cost = C[0].map(u => tcost(toks[0], 0, n, u)); const back = [];
+  for (let k = 1; k < n; k++) {
+    const bk = [], nc = C[k].map(u => {
+      let best = Infinity, bi = 0;
+      C[k - 1].forEach((v, j) => { const c = cost[j] + jcost(v, u); if (c < best) { best = c; bi = j; } });
+      bk.push(bi); return best + tcost(toks[k], k, n, u);
+    });
+    back.push(bk); cost = nc;
+  }
+  let j = cost.indexOf(Math.min(...cost)); const path = [C[n - 1][j]];
+  for (let k = n - 2; k >= 0; k--) { j = back[k][j]; path.unshift(C[k][j]); }
+  return path;
+}
+// Glue the chosen units: runs from one take stay one slice; 10 ms crossfades at joins; pauses at punctuation.
+function render(toks, path) {
+  const out = [], XF = Math.round(0.01 * SR), sil = s => new Float32Array(Math.round(s * SR));
+  let k = 0;
+  while (k < path.length) {
+    const u = path[k];
+    if (u.gap || u.sub) {
+      if (u.gap) out.push(sil(0.25));
+      else for (const c of u.chunks) out.push(c.gap ? sil(0.06) : seg(c.take.audio, c.s, c.e).slice());
+      const p = toks[k].p; if (p && k < path.length - 1) out.push(sil(p === "," ? 0.15 : 0.35));
+      k++; continue;
+    }
+    let r = k; while (r + 1 < path.length && cont(path[r], path[r + 1])) r++;
+    out.push(seg(u.take.audio, u.s - 0.01, path[r].e + 0.01).slice());
+    const p = toks[r].p; if (p && r < path.length - 1) out.push(sil(p === "," ? 0.15 : 0.35));
+    k = r + 1;
+  }
+  const len = out.reduce((a, x) => a + x.length, 0);
+  const y = new Float32Array(len + 1); let pos = 0;
+  for (const x of out) {
+    const o = pos > 0 && x.some(v => v) ? Math.min(XF, pos, x.length) : 0;   // overlap-add crossfade
+    for (let i = 0; i < x.length; i++) { const g = i < o ? i / o : 1; y[pos - o + i] = y[pos - o + i] * (i < o ? 1 - g : 0) + x[i] * g; }
+    pos += x.length - o;
+  }
+  return y.subarray(0, pos);
+}
+function concat(text, pins) {
+  const toks = tokens(text), inv = inventory(), path = select(toks, inv, pins);
+  return { toks, path, inv, audio: render(toks, path) };
+}
+
+// ---------- Pocket TTS (in the browser; voice cloned from your accepted takes) ----------
+function reference() {
+  const parts = [], gap = new Float32Array(Math.round(0.3 * SR)); let len = 0;
+  for (const t of usable()) {
+    if (len >= REF_SECONDS * SR) break;
+    const x = seg(t.audio, t.words[0].s - 0.05, t.words.at(-1).e + 0.1);
+    parts.push(x, gap); len += x.length + gap.length;
+  }
+  const y = new Float32Array(len); let p = 0; for (const x of parts) { y.set(x, p); p += x.length; }
+  return y;
+}
+// Pocket TTS runs in the browser (onnxruntime-web worker, Czech export ~213 MB, cached after the first load)
+// It gets one sentence at a time: the Czech model stops after the first one.
+const POCKET_MODEL = "https://huggingface.co/Failing9617/pocket-tts-czech-onnx/resolve/main/";   // export_pocket_cs.py output
+let pw, pwReady, pwSeq = 0;
+const pwWait = new Map();
+function pocketWorker() {
+  return pwReady ||= new Promise((res, rej) => {
+    pw = new Worker("pocket-worker.js", { type: "module" });
+    pw.onmessage = ({ data: m }) => {
+      if (m.type === "progress") { $("prog").hidden = m.loaded >= m.total; $("prog").value = m.loaded / m.total;
+        status(`Stahuji Pocket TTS do prohlížeče (jednou): ${(m.loaded / 1e6).toFixed(0)}/${(m.total / 1e6).toFixed(0)} MB`); }
+      else if (m.type === "ready") { $("prog").hidden = true; status(`Pocket TTS v prohlížeči připraven (${m.threads} vláken)`, "ok"); res(); }
+      else if (m.type === "error") { pwReady = null; pw.terminate(); rej(new Error("Pocket v prohlížeči: " + m.error)); }
+      else { const w = pwWait.get(m.id); pwWait.delete(m.id); m.error ? w?.rej(new Error(m.error)) : w?.res(m.audio); }
+    };
+    pw.postMessage({ type: "init", base: POCKET_MODEL });
+  });
+}
+async function pocketBrowser(text, ref, refKey) {
+  await pocketWorker();
+  const parts = [], gap = new Float32Array(Math.round(0.25 * SR));
+  for (const sentence of text.split(/(?<=[.!?])\s+/).filter(Boolean)) {
+    const id = ++pwSeq;
+    parts.push(await new Promise((res, rej) => { pwWait.set(id, { res, rej }); pw.postMessage({ type: "speak", id, text: sentence, ref, refKey }); }), gap);
+  }
+  parts.pop();
+  const y = new Float32Array(parts.reduce((a, x) => a + x.length, 0)); let p = 0; for (const x of parts) { y.set(x, p); p += x.length; }
+  return y;   // already 24 kHz = SR
+}
+async function pocket(text) {
+  const ref = reference();
+  if (ref.length < SR * 3) throw new Error("Nejdřív nahraj aspoň pár vět (reference < 3 s).");
+  return pocketBrowser(text, ref, usable().slice(0, 12).map(t => t.id).join(",") + ":" + ref.length);
+}
+async function werOf(text, audio) {
+  const t = (await transcribe(audio)).text.trim();
+  return { cer: cerOf(text, t), text: t };
+}
+
+// ---------- Synthesis tab ----------
+let synPins = {}, synLast;
+function doSynth() {
+  const text = $("synText").value.trim(); if (!text) return;
+  const r = synLast = concat(text, synPins);
+  $("chips").innerHTML = ""; $("alts").innerHTML = "";
+  r.path.forEach((u, k) => {
+    const c = document.createElement("span");
+    c.className = "chip" + (u.gap ? " miss" : u.sub ? " sub" : "") + (synPins[k] ? " pin" : "") + (k && cont(r.path[k - 1], u) ? " join" : "");
+    c.textContent = r.toks[k].raw + (u.gap ? "" : u.sub ? ` (${u.chunks.length} úseků)` : ` (${(r.inv.get(r.toks[k].w) || []).length})`);
+    c.onclick = () => showAlts(k);
+    $("chips").append(c);
+  });
+  const miss = r.path.filter(u => u.gap).length, subs = r.path.filter(u => u.sub).length;
+  const joins = r.path.filter((u, k) => k && !u.gap && !r.path[k - 1].gap && !cont(r.path[k - 1], u)).length + r.path.reduce((a, u) => a + (u.sub ? u.chunks.length - 1 : 0), 0);
+  $("synOut").textContent = `${(r.audio.length / SR).toFixed(1)} s · ${joins} spojů` + (subs ? ` · ${subs} slov z hlásek` : "") + (miss ? ` · ${miss} slov chybí úplně` : "");
+  play(r.audio);
+}
+function showAlts(k) {
+  const r = synLast, list = r.inv.get(r.toks[k].w) || [];
+  $("alts").innerHTML = `<p class="mut">Jednotky pro „${r.toks[k].raw}“:</p>`;
+  if (r.path[k].sub) {
+    $("alts").innerHTML += `<p class="mut">Slovo nemáš nahrané, je složené z ${r.path[k].chunks.length} úseků hlásek (střih uprostřed hlásky):</p>`;
+    for (const c of r.path[k].chunks) {
+      const d = document.createElement("div"); d.className = "alt";
+      d.innerHTML = `<span><b>${c.label}</b> <span class="mut">${c.gap ? "nenahraná hláska" : "z věty: " + c.take.text}</span></span>${c.gap ? "" : '<button class="b">▶</button>'}`;
+      if (!c.gap) d.querySelector("button").onclick = () => play(seg(c.take.audio, c.s, c.e));
+      $("alts").append(d);
+    }
+    return;
+  }
+  if (!list.length) $("alts").innerHTML += `<p class="bad">Nemáš nahrané. Přidej větu s tímhle slovem v záložce Data.</p>`;
+  for (const u of list) {
+    const d = document.createElement("div"); d.className = "alt";
+    const sel = r.path[k] === u;
+    d.innerHTML = `<span>${sel ? "●" : "○"}${u.flag ? " ⚠" : ""} <span class="mut">${u.take.words.map((w, i) => i === u.i ? `<b style="color:var(--fg)">${w.raw}</b>` : w.raw).join(" ")}</span></span>
+      <span class="row"><button class="b">▶</button><button class="b">Použít</button></span>`;
+    const [pb, ub] = d.querySelectorAll("button");
+    pb.onclick = () => play(seg(u.take.audio, u.s, u.e));
+    ub.onclick = () => {   // manual swaps are logged: future labels for the outlier/join thresholds
+      const was = r.path[k], log = JSON.parse(localStorage.swaps || "[]");
+      log.push({ w: r.toks[k].w, text: r.toks.map(t => t.raw).join(" "), from: was.take ? [was.take.id, was.i] : null, to: [u.take.id, u.i], t: Date.now() });
+      localStorage.swaps = JSON.stringify(log);
+      synPins[k] = u; doSynth(); showAlts(k); };
+    $("alts").append(d);
+  }
+  if (synPins[k]) { const b = document.createElement("button"); b.className = "b"; b.textContent = "Automaticky";
+    b.onclick = () => { delete synPins[k]; doSynth(); showAlts(k); }; $("alts").append(b); }
+}
+$("synBtn").onclick = () => { synPins = {}; doSynth(); };
+$("joinF").checked = localStorage.joinF !== "0";
+$("joinF").onchange = () => { localStorage.joinF = $("joinF").checked ? "1" : "0"; if ($("synText").value.trim()) doSynth(); };
+$("synText").onkeydown = e => e.key === "Enter" && $("synBtn").click();
+$("synRand").onclick = () => { $("synText").value = tests[Math.floor(Math.random() * tests.length)]; synPins = {}; doSynth(); };
+$("pocketBtn").onclick = async () => {
+  const text = $("synText").value.trim(); if (!text) return;
+  try { status("Pocket TTS generuje…"); play(await pocket(text)); status(""); } catch (e) { status(e.message, "bad"); }
+};
+
+// ---------- A/B ----------
+const votes = () => JSON.parse(localStorage.votes || "[]");
+function renderTally() {
+  const v = votes(), n = k => v.filter(x => x.win === k).length;
+  const wer = sys => { const a = v.map(x => x.cer?.[sys]).filter(x => x != null); return a.length ? ` · průměrné CER ${(a.reduce((p, q) => p + q, 0) / a.length * 100).toFixed(0)} %` : ""; };
+  $("tally").innerHTML = `<p>Konkatenace: <b>${n("concat")}</b>${wer("concat")}<br>Pocket TTS: <b>${n("pocket")}</b>${wer("pocket")}<br>Nerozhodně: <b>${n("tie")}</b></p>
+    <p class="mut">${usable().length} přijatých nahrávek. Hlasuj znovu, až jich přibude: jak se poměr mění s množstvím dat?</p>
+    ${v.length ? '<button class="b" id="clrVotes">Vynulovat skóre</button>' : ""}`;
+  $("clrVotes")?.addEventListener("click", () => { if (confirm("Vynulovat skóre?")) { localStorage.votes = "[]"; renderTally(); } });
+}
+$("abGo").onclick = async () => {
+  const text = $("abText").value.trim() || tests[Math.floor(Math.random() * tests.length)];
+  const box = $("abRound"); box.innerHTML = `<p class="prompt">${text}</p><p class="mut">Generuji…</p>`;
+  try {
+    const c = concat(text).audio, p = await pocket(text), flip = Math.random() < 0.5;
+    const sys = flip ? ["pocket", "concat"] : ["concat", "pocket"], aud = flip ? [p, c] : [c, p];
+    box.innerHTML = `<p class="prompt">${text}</p><div class="row"><button class="b">▶ A</button><button class="b">▶ B</button></div>
+      <div class="row" style="margin-top:8px"><button class="b pri">A lepší</button><button class="b">Stejné</button><button class="b pri">B lepší</button></div><div class="res mut"></div>`;
+    const bs = box.querySelectorAll("button");
+    bs[0].onclick = () => play(aud[0]); bs[1].onclick = () => play(aud[1]);
+    const vote = async win => {
+      [2, 3, 4].forEach(i => bs[i].disabled = true);
+      const rec = { text, win, n: usable().length, t: Date.now() }, v = votes(); v.push(rec); localStorage.votes = JSON.stringify(v); renderTally();
+      box.querySelector(".res").textContent = `A = ${sys[0] === "concat" ? "konkatenace" : "Pocket TTS"}, B = ${sys[1] === "concat" ? "konkatenace" : "Pocket TTS"}. ${asrName()} počítá srozumitelnost…`;
+      try {
+        const [wa, wb] = [await werOf(text, aud[0]), await werOf(text, aud[1])];
+        rec.cer = { [sys[0]]: wa.cer, [sys[1]]: wb.cer };
+        const v2 = votes(); v2[v2.length - 1] = rec; localStorage.votes = JSON.stringify(v2); renderTally();
+        box.querySelector(".res").innerHTML += `<br>A: „${wa.text}“ (CER ${(wa.cer * 100).toFixed(0)} %)<br>B: „${wb.text}“ (CER ${(wb.cer * 100).toFixed(0)} %)`;
+      } catch (e) { box.querySelector(".res").textContent += " ASR selhalo: " + e.message; }
+    };
+    bs[2].onclick = () => vote(sys[0]); bs[3].onclick = () => vote("tie"); bs[4].onclick = () => vote(sys[1]);
+    play(aud[0]).then(() => new Promise(r => setTimeout(r, 400))).then(() => play(aud[1]));
+  } catch (e) { box.innerHTML += `<p class="bad">${e.message}</p>`; }
+};
+
+// ---------- Data tab ----------
+function renderData() {
+  $("promptsTa").value = prompts.join("\n"); $("testsTa").value = tests.join("\n");
+  $("refSec").textContent = (reference().length / SR).toFixed(0);
+  document.querySelector(`input[name=asr][value=${localStorage.asr === "openai" ? "openai" : "whisper"}]`).checked = true;
+  $("keyBox").hidden = localStorage.asr !== "openai";
+  $("oaKey").value = getKey(); $("oaRemember").checked = !!localStorage.getItem(KEY);
+}
+document.querySelectorAll("input[name=asr]").forEach(r => r.onchange = () => { localStorage.asr = r.value; renderData(); });
+const forgetKey = () => { sessionStorage.removeItem(KEY); localStorage.removeItem(KEY); };
+$("oaSave").onclick = () => { const k = $("oaKey").value.trim(); forgetKey();
+  if (k) ($("oaRemember").checked ? localStorage : sessionStorage).setItem(KEY, k);
+  status(k ? "Klíč uložen, kontrolu dělá " + OA_MODEL + "." : "Bez klíče: kontrolu dělá Whisper v prohlížeči.", "ok"); };
+$("recheck").onclick = async () => { const bad = takes.filter(t => t.state === "bad");
+  status(`Kontroluji ${bad.length} nahrávek…`); for (const t of bad) await check(t);
+  status(`Hotovo: přijato ${bad.filter(t => t.state === "ok").length} z ${bad.length}.`, "ok"); };
+$("oaForget").onclick = () => { forgetKey(); renderData(); status("Klíč smazán.", "ok"); };
+$("saveP").onclick = () => { prompts = lines($("promptsTa").value); tests = lines($("testsTa").value);
+  localStorage.prompts = prompts.join("\n"); localStorage.tests = tests.join("\n"); renderRec(); status("Uloženo.", "ok"); };
+$("setCov").onclick = () => { [$("promptsTa").value, $("testsTa").value] = PRESETS.cov; };
+$("setHome").onclick = () => { [$("promptsTa").value, $("testsTa").value] = PRESETS.home; };
+$("refPlay").onclick = () => play(reference());
+$("exp").onclick = () => {
+  const data = { v: 1, prompts, tests, votes: votes(), swaps: JSON.parse(localStorage.swaps || "[]"),
+    takes: takes.map(({ feat, ...t }) => ({ ...t, audio: b64(wav(t.audio)) })) };
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
+  a.download = `tts-lab-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+};
+$("imp").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  try {
+    const d = JSON.parse(await f.text());
+    for (const t of d.takes) { t.audio = await decode(unb64(t.audio).buffer); await dbPut(t); }
+    if (d.prompts) { prompts = d.prompts; localStorage.prompts = prompts.join("\n"); }
+    if (d.tests) { tests = d.tests; localStorage.tests = tests.join("\n"); }
+    if (d.votes) localStorage.votes = JSON.stringify(d.votes);
+    if (d.swaps) localStorage.swaps = JSON.stringify(d.swaps);
+    takes = await dbAll(); renderRec(); renderData(); status(`Importováno ${d.takes.length} nahrávek.`, "ok");
+  } catch (err) { status("Import selhal: " + err.message, "bad"); }
+};
+$("wipe").onclick = async () => {
+  if (!confirm("Smazat všechny nahrávky? (Nejdřív si udělej export.)")) return;
+  for (const t of takes) await dbDel(t.id); takes = []; renderRec(); renderData();
+};
+
+// ---------- tabs ----------
+document.querySelectorAll("header button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("header button, section").forEach(x => x.classList.remove("on"));
+  b.classList.add("on"); $(b.dataset.tab).classList.add("on"); status("");
+  if (b.dataset.tab === "data") renderData();
+  if (b.dataset.tab === "ab") renderTally();
+});
+
+takes = await dbAll();
+// takes stuck in "asr" (page closed mid-check) get re-checked
+for (const t of takes) if (t.state === "asr") t.state = "new";   // older versions
+(async () => { for (const t of takes.filter(t => t.g2pv !== G2PV && t.state !== "bad")) await align(t); })();   // new or older G2P
+renderRec();
+window.ttslab = { pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, subword, phoneIndex };  // for console/tests
+</script>
+</body>
+</html>
