@@ -75,8 +75,9 @@
       <button class="b" id="synRand">🎲 Testovací věta</button>
       <button class="b" id="pocketBtn">Pocket TTS</button>
     </div>
+    <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="oldEngine"> Starý výběr po slovech (jen pro porovnání; nově se vybírají difony a celá slova vyjdou sama)</label>
     <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="joinF"> Cena spoje podle F0 + spektra (ARTIC); vypnuto = každý spoj stojí stejně</label>
-    <p class="mut">Klepni na slovo a vyber jinou jednotku. Zelený okraj = navazuje na předchozí slovo ve stejné nahrávce (bez spoje). Oranžové = slovo nenahrané, složené z hlásek (difony a delší úseky).</p>
+    <p class="mut">Klepni na slovo: uvidíš, z čeho je složené, a můžeš vynutit celé slovo z jiné nahrávky. Zelený okraj = navazuje na předchozí slovo bez střihu. Oranžové = složené z víc úseků (difony a delší kusy).</p>
     <div id="chips"></div>
     <div id="alts"></div>
     <div id="synOut" class="mut"></div>
@@ -613,7 +614,7 @@ function goNextTodo() {
 }
 $("nextTodo").onclick = goNextTodo;
 
-// ---------- concatenative synthesis (unit selection over words) ----------
+// ---------- concatenative synthesis, old engine: unit selection over words + subword fallback ----------
 function inventory() {
   const inv = new Map(), flags = outliers();
   for (const t of usable()) t.words.forEach((w, i) => {
@@ -733,10 +734,155 @@ function render(toks, path) {
   }
   return y.subarray(0, pos);
 }
-function concat(text, pins) {
+function concatWords(text, pins) {
   const toks = tokens(text), inv = inventory(), path = select(toks, inv, pins);
-  return { toks, path, inv, audio: render(toks, path) };
+  return { engine: "word", toks, path, inv, audio: render(toks, path) };
 }
+// ---------- diphone unit selection (ARTIC-style) ----------
+// One Viterbi over diphones (middle of a phone to the middle of the next one). Diphones that are neighbours in a
+// recording join for free, so whole words and phrases come out by themselves whenever they were recorded; cuts
+// otherwise fall mid-phone, which tolerates alignment errors (why ARTIC uses diphones, Tihelka IS 2005).
+const K_CAND = 50;          // candidates kept per position (plus every continuation of a kept one)
+const PAD = 0.005;          // extra audio on each side of a cut for the crossfade
+const midT = p => (p.s + p.e) / 2;
+let dIdx;
+function diphoneIndex() {
+  const U = usable(), key = U.length + ":" + U.reduce((a, t) => a + t.phones.length, 0) + ":" + localStorage.joinF;
+  if (dIdx?.key === key) return dIdx;
+  const flags = outliers(), occ = new Map(), byPos = new Map(), phoneOcc = new Map();
+  const add = o => { (occ.get(o.key) || occ.set(o.key, []).get(o.key)).push(o); if (o.a >= 0 && o.b >= 0) byPos.set(o.take.id + ":" + o.a, o); };
+  for (const t of U) {
+    const ph = t.phones, W = t.words, n = ph.length;
+    const fin = k => !!W[k].p || k === W.length - 1, ptype = k => W[k].p || (k === W.length - 1 ? "." : "");
+    const pause = i => i === 0 || i === n || (ph[i].k !== ph[i - 1].k && W[ph[i].k].s - W[ph[i - 1].k].e > 0.03);
+    const feat = (a, b) => { const k = a >= 0 ? ph[a].k : ph[b].k;
+      return { wordStart: b >= 0 && (b === 0 || ph[b - 1].k !== ph[b].k), wordEnd: a >= 0 && (a === n - 1 || ph[a + 1].k !== ph[a].k),
+        final: fin(k), ptype: ptype(k), flag: flags.has(t.id + ":" + k), l2: a > 0 ? ph[a - 1].p : "_", r2: b >= 0 && b + 1 < n ? ph[b + 1].p : "_" }; };
+    ph.forEach((p, i) => (phoneOcc.get(p.p) || phoneOcc.set(p.p, []).get(p.p)).push([t, i]));
+    for (let i = 0; i <= n; i++) {
+      if (pause(i)) {
+        if (i > 0) add({ take: t, a: i - 1, b: -1, key: ph[i - 1].p + "_", s: midT(ph[i - 1]), e: ph[i - 1].e + 0.03, ...feat(i - 1, -1) });
+        if (i < n) add({ take: t, a: -1, b: i, key: "_" + ph[i].p, s: Math.max(0, ph[i].s - 0.02), e: midT(ph[i]), ...feat(-1, i) });
+      } else add({ take: t, a: i - 1, b: i, key: ph[i - 1].p + ph[i].p, s: midT(ph[i - 1]), e: midT(ph[i]), ...feat(i - 1, i) });
+    }
+  }
+  return dIdx = { key, occ, byPos, phoneOcc };
+}
+const contig = (u, v) => !!u.take && u.take === v.take && u.b >= 0 && v.a === u.b && !u.parts && !v.parts;
+const firstOf = u => u.parts ? u.parts.find(p => p.take) : u, lastOf = u => u.parts ? u.parts.findLast(p => p.take) : u;
+function djoin(u, v) {
+  if (contig(u, v)) return 0;
+  const A = lastOf(u), B = firstOf(v);
+  return 1 + (A && B ? joinZ(A.take, A.e, B.take, B.s) : 0);
+}
+// A diphone never recorded: glue half of the left phone to half of the right one (cut on the phone edge, cost +2),
+// a phone never recorded at all becomes 60 ms of silence (cost +10).
+function fallbackUnits(L, R, idx) {
+  const half = (ph, end) => { const o = idx.phoneOcc.get(ph); if (!o) return null;
+    return o.slice(0, 6).map(([t, i]) => end ? { take: t, s: midT(t.phones[i]), e: t.phones[i].e } : { take: t, s: t.phones[i].s, e: midT(t.phones[i]) }); };
+  const ls = L === "_" ? [null] : half(L, true), rs = R === "_" ? [null] : half(R, false), out = [];
+  for (const l of ls || [{ gap: true }]) for (const r of rs || [{ gap: true }]) {
+    const parts = [l, r].filter(Boolean);
+    out.push({ key: L + R, parts, hard: true, extra: (ls && rs ? 2 : 10) + (l?.take && r?.take ? joinZ(l.take, l.e, r.take, r.s) : 0) });
+  }
+  return out.sort((x, y) => x.extra - y.extra).slice(0, 6);
+}
+function phrases(toks) {   // split at punctuation; each phrase is synthesized between pauses
+  const per = sentencePhones(toks.map(t => t.raw)), out = []; let cur = [];
+  toks.forEach((t, k) => { cur.push(k); if (t.p || k === toks.length - 1) { out.push(cur); cur = []; } });
+  return out.map(ks => {
+    const ph = ks.flatMap(k => per[k].map((p, j) => ({ p, k, first: j === 0, last: j === per[k].length - 1 })));
+    const last = ks.at(-1);
+    return { ks, ph, ptype: toks[last].p || ".", lastWord: last, pause: toks[last].p === "," ? 0.15 : 0.35 };
+  });
+}
+// pins[k] = { take, i0 }: word k must come whole from that recording (phone i0 = its first phone there)
+function selectDiphones(phr, pins, idx) {
+  const { ph } = phr, n = ph.length, C = [];
+  for (let d = 0; d <= n; d++) {
+    const L = d ? ph[d - 1] : null, R = d < n ? ph[d] : null, key = (L ? L.p : "_") + (R ? R.p : "_");
+    const tgt = { wordStart: !!R?.first, wordEnd: !!L?.last, inLast: (R || L).k === phr.lastWord, l2: d > 1 ? ph[d - 2].p : "_", r2: d + 1 < n ? ph[d + 1].p : "_" };
+    const pk = L && R && L.k === R.k ? pins[L.k] : null;
+    if (pk) {   // inside a pinned word: the one diphone at the matching place of the chosen recording
+      const firstD = ph.findIndex(p => p.k === L.k) + 1, u = idx.byPos.get(pk.take.id + ":" + (pk.i0 + d - firstD));
+      if (u) { C.push([{ ...u, tc: 0 }]); continue; }
+    }
+    const tc = u => (u.flag ? 2 : 0) + (u.wordStart !== tgt.wordStart ? 0.3 : 0) + (u.wordEnd !== tgt.wordEnd ? 0.3 : 0)
+      + (tgt.inLast ? (u.final && u.ptype === phr.ptype ? 0 : 1) : (u.final ? 0.7 : 0))
+      + (u.l2 !== tgt.l2 ? 0.15 : 0) + (u.r2 !== tgt.r2 ? 0.15 : 0);
+    let cand = (idx.occ.get(key) || []).map(u => ({ ...u, tc: tc(u) }));
+    if (!cand.length) cand = fallbackUnits(L ? L.p : "_", R ? R.p : "_", idx).map(u => ({ ...u, tc: u.extra }));
+    cand.sort((x, y) => x.tc - y.tc);
+    const keep = cand.slice(0, K_CAND), prev = C[d - 1] || [];
+    for (const u of cand.slice(K_CAND)) if (prev.some(v => contig(v, u))) keep.push(u);   // never lose a free continuation
+    C.push(keep);
+  }
+  let cost = C[0].map(u => u.tc); const back = [];
+  for (let d = 1; d < C.length; d++) {
+    const bk = [];
+    cost = C[d].map(u => { let best = Infinity, bi = 0;
+      C[d - 1].forEach((v, j) => { const c = cost[j] + djoin(v, u); if (c < best) { best = c; bi = j; } });
+      bk.push(bi); return best + u.tc; });
+    back.push(bk);
+  }
+  let j = cost.indexOf(Math.min(...cost)); const path = [C.at(-1)[j]];
+  for (let d = C.length - 2; d >= 0; d--) { j = back[d][j]; path.unshift(C[d][j]); }
+  return path;
+}
+function renderDiphones(phrs) {
+  const out = [];
+  phrs.forEach((phr, pi) => {
+    const path = phr.path; let d = 0;
+    while (d < path.length) {
+      const u = path[d];
+      if (u.parts) { for (const p of u.parts) out.push(p.gap ? new Float32Array(Math.round(0.06 * SR)) : seg(p.take.audio, p.s - PAD, p.e + PAD).slice()); d++; continue; }
+      let r = d; while (r + 1 < path.length && contig(path[r], path[r + 1])) r++;
+      out.push(seg(u.take.audio, u.s - PAD, path[r].e + PAD).slice());
+      d = r + 1;
+    }
+    if (pi < phrs.length - 1) out.push(new Float32Array(Math.round(phr.pause * SR)));
+  });
+  const XF = Math.round(0.01 * SR), y = new Float32Array(out.reduce((a, x) => a + x.length, 0) + 1); let pos = 0;
+  for (const x of out) {
+    const o = pos > 0 && x.some(v => v) ? Math.min(XF, pos, x.length) : 0;   // overlap-add crossfade
+    for (let i = 0; i < x.length; i++) { const g = i < o ? i / o : 1; y[pos - o + i] = y[pos - o + i] * (i < o ? 1 - g : 0) + x[i] * g; }
+    pos += x.length - o;
+  }
+  return y.subarray(0, pos);
+}
+// Whole-word occurrences of word k in the recordings (for the alternatives list and pins).
+function wordOccurrences(phones) {
+  const idx = phoneIndex(), seq = phones.join(""), out = [];
+  if (!seq) return out;
+  for (let pos = idx.str.indexOf(seq); pos >= 0 && out.length < 30; pos = idx.str.indexOf(seq, pos + 1)) {
+    const [t, i] = idx.at[pos], last = t.phones[i + phones.length - 1];
+    if (t.phones[i].k === last.k && (i === 0 || t.phones[i - 1].k !== t.phones[i].k) && t.phones[i + phones.length]?.k !== last.k)
+      out.push({ take: t, i0: i, k: t.phones[i].k, s: t.words[t.phones[i].k].s, e: t.words[last.k].e });
+  }
+  return out;
+}
+function concatDiphones(text, pins = {}) {
+  const toks = tokens(text), idx = diphoneIndex(), phrs = phrases(toks);
+  for (const phr of phrs) phr.path = phr.ph.length ? selectDiphones(phr, pins, idx) : [];
+  // per word: how many pieces (runs from one recording) it was built from
+  const words = toks.map(t => ({ raw: t.raw, w: t.w, pieces: 0, gap: false, joinPrev: false, from: [], phones: [] }));
+  for (const phr of phrs) phr.ks.forEach(k => {
+    const ds = phr.ph.map((p, i) => p.k === k ? i : -1).filter(i => i >= 0), W = words[k];
+    if (!ds.length) return;
+    const from = ds[0], to = ds.at(-1) + 1, P = phr.path;   // diphones entering .. leaving the word
+    W.phones = ds.map(i => phr.ph[i].p); W.pieces = 1; W.joinPrev = from > 0 && contig(P[from - 1], P[from]);
+    for (let d = from; d <= to; d++) {
+      const u = P[d];
+      if (u.parts) { W.pieces += u.parts.length - 1; if (u.parts.some(q => q.gap)) W.gap = true; }
+      // a cut between P[d-1] and P[d] lies mid-phone ph[d-1]; cuts in the word's first/last phone are the normal
+      // diphone joins at word edges, only cuts in its inner phones split the word
+      if (d >= from + 2 && d <= to - 1 && !contig(P[d - 1], u)) W.pieces++;
+      const src = firstOf(u); if (src?.take && !W.from.includes(src.take)) W.from.push(src.take);
+    }
+  });
+  return { engine: "diphone", toks, words, phrs, audio: renderDiphones(phrs) };
+}
+const concat = (text, pins) => localStorage.engine === "word" ? concatWords(text, pins) : concatDiphones(text, pins);
 
 // ---------- Pocket TTS (in the browser; voice cloned from your accepted takes) ----------
 function reference() {
@@ -793,6 +939,7 @@ let synPins = {}, synLast;
 function doSynth() {
   const text = $("synText").value.trim(); if (!text) return;
   const r = synLast = concat(text, synPins);
+  if (r.engine === "diphone") return doSynthDiphone(r);
   $("chips").innerHTML = ""; $("alts").innerHTML = "";
   r.path.forEach((u, k) => {
     const c = document.createElement("span");
@@ -806,7 +953,42 @@ function doSynth() {
   $("synOut").textContent = `${(r.audio.length / SR).toFixed(1)} s · ${joins} spojů` + (subs ? ` · ${subs} slov z hlásek` : "") + (miss ? ` · ${miss} slov chybí úplně` : "");
   play(r.audio);
 }
+function doSynthDiphone(r) {
+  $("chips").innerHTML = ""; $("alts").innerHTML = "";
+  r.words.forEach((W, k) => {
+    const c = document.createElement("span");
+    c.className = "chip" + (W.gap ? " miss" : W.pieces > 1 ? " sub" : "") + (synPins[k] ? " pin" : "") + (W.joinPrev ? " join" : "");
+    c.textContent = W.raw + (W.pieces > 1 ? ` (${W.pieces} úseků)` : "");
+    c.onclick = () => showAlts(k);
+    $("chips").append(c);
+  });
+  const cuts = r.phrs.reduce((a, phr) => a + phr.path.filter((u, d) => d && !contig(phr.path[d - 1], u)).length + phr.path.reduce((b, u) => b + (u.parts ? u.parts.length - 1 : 0), 0), 0);
+  const whole = r.words.filter(W => W.pieces === 1 && !W.gap).length;
+  $("synOut").textContent = `${(r.audio.length / SR).toFixed(1)} s · ${cuts} střihů · ${whole}/${r.words.length} slov vcelku z jedné nahrávky`;
+  play(r.audio);
+}
+function showAltsDiphone(k) {
+  const r = synLast, W = r.words[k], occ = wordOccurrences(W.phones);
+  $("alts").innerHTML = `<p class="mut">„${W.raw}“: ${W.pieces === 1 ? "vcelku z jedné nahrávky" : `složené z ${W.pieces} úseků`}${W.from.length ? " (z: " + W.from.map(t => "„" + t.text.slice(0, 40) + "…“").join(", ") + ")" : ""}.</p>`;
+  if (!occ.length) $("alts").innerHTML += `<p class="mut">Celé tohle slovo v nahrávkách nemáš, skládá se z difonů.</p>`;
+  for (const o of occ) {
+    const d = document.createElement("div"), sel = synPins[k]?.take === o.take && synPins[k]?.i0 === o.i0; d.className = "alt";
+    d.innerHTML = `<span>${sel ? "●" : "○"} <span class="mut">${o.take.words.map((w, i) => i === o.k ? `<b style="color:var(--fg)">${w.raw}</b>` : w.raw).join(" ")}</span></span>
+      <span class="row"><button class="b">▶</button><button class="b">Použít celé</button></span>`;
+    const [pb, ub] = d.querySelectorAll("button");
+    pb.onclick = () => play(seg(o.take.audio, o.s, o.e));
+    ub.onclick = () => {   // manual swaps are logged: future labels for the outlier/join thresholds
+      const log = JSON.parse(localStorage.swaps || "[]");
+      log.push({ w: W.w, text: r.toks.map(t => t.raw).join(" "), to: [o.take.id, o.k], engine: "diphone", t: Date.now() });
+      localStorage.swaps = JSON.stringify(log);
+      synPins[k] = { take: o.take, i0: o.i0 }; doSynth(); showAlts(k); };
+    $("alts").append(d);
+  }
+  if (synPins[k]) { const b = document.createElement("button"); b.className = "b"; b.textContent = "Automaticky";
+    b.onclick = () => { delete synPins[k]; doSynth(); showAlts(k); }; $("alts").append(b); }
+}
 function showAlts(k) {
+  if (synLast.engine === "diphone") return showAltsDiphone(k);
   const r = synLast, list = r.inv.get(r.toks[k].w) || [];
   $("alts").innerHTML = `<p class="mut">Jednotky pro „${r.toks[k].raw}“:</p>`;
   if (r.path[k].sub) {
@@ -839,6 +1021,8 @@ function showAlts(k) {
 }
 $("synBtn").onclick = () => { synPins = {}; doSynth(); };
 $("joinF").checked = localStorage.joinF !== "0";
+$("oldEngine").checked = localStorage.engine === "word";
+$("oldEngine").onchange = () => { localStorage.engine = $("oldEngine").checked ? "word" : "diphone"; synPins = {}; if ($("synText").value.trim()) doSynth(); };
 $("joinF").onchange = () => { localStorage.joinF = $("joinF").checked ? "1" : "0"; if ($("synText").value.trim()) doSynth(); };
 $("synText").onkeydown = e => e.key === "Enter" && $("synBtn").click();
 $("synRand").onclick = () => { $("synText").value = tests[Math.floor(Math.random() * tests.length)]; synPins = {}; doSynth(); };
@@ -941,7 +1125,7 @@ takes = await dbAll();
 for (const t of takes) if (t.state === "asr") t.state = "new";   // older versions
 (async () => { for (const t of takes.filter(t => t.g2pv !== G2PV && t.state !== "bad")) await align(t); })();   // new or older G2P
 renderRec();
-window.ttslab = { pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, subword, phoneIndex };  // for console/tests
+window.ttslab = { concatDiphones, concatWords, diphoneIndex, pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, subword, phoneIndex };  // for console/tests
 </script>
 </body>
 </html>
