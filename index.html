@@ -143,7 +143,7 @@ const SR = 24000;                       // stored/synth sample rate (= Pocket TT
 const ASR_MODEL = "onnx-community/whisper-small_timestamped";
 const REF_SECONDS = 15;                 // Pocket voice reference. Tested 2026-12-13: 6-20 s fine, 30 s drops words, 60 s babbles
                                         // (it is a prompt, not fine-tuning; the "1 min" of Lehečka et al. TSD 2024 was fine-tuning)
-const G2PV = 2;                         // bump when g2p.js changes: takes get re-aligned
+const G2PV = 3;                         // bump when g2p.js or the alignment changes: takes get re-aligned
 const CER_OK = 0.15;                    // take accepted when Whisper's letters match the prompt this well
 const DEF_PROMPTS = `Dobré ráno, venku je pět stupňů a zataženo.
 Teplota v obýváku je dvacet jedna stupňů.
@@ -369,6 +369,40 @@ const forcedAlign = (x, toks) => serial(async () => {
     lp: lpN[i] ? lpS[i] / lpN[i] : null }));
   return { words, phones };
 });
+// CTC fires after a phone has started, so our boundaries come out late. Per boundary type (class of the left
+// phone > class of the right one, "_" = pause) subtract the median offset against Montreal Forced Aligner,
+// fitted on the owner's 81 takes by scripts/tts-lab/fit_offsets.py (held-out MAE 39 -> 19 ms, within 20 ms
+// 21 % -> 64 %). Boundary-specific correction as in Matoušek, Tihelka & Psutka, Eurospeech 2003.
+const OFFSETS = {"F+>L": 0.02, "F+>N": 0.04, "F+>V": 0.031, "F->F-": 0.034, "F->L": 0.015, "F->S-": 0.044, "F->V": 0.023, "L>F+": 0.042, "L>F-": 0.077, "L>V": 0.026, "L>_": 0.105, "N>S-": 0.029, "N>V": 0.026, "S+>L": 0.037, "S+>N": 0.016, "S+>V": 0.024, "S->F-": 0.043, "S->L": 0.039, "S->N": 0.024, "S->S-": 0.048, "S->V": 0.025, "S->_": 0.07, "V>F+": 0.036, "V>F-": 0.053, "V>L": 0.036, "V>N": 0.04, "V>S+": 0.044, "V>S-": 0.055, "V>V": 0.078, "V>_": 0.05, "_>F+": 0.04, "_>F-": 0.047, "_>L": -0.01, "_>N": 0.0, "_>S+": 0.02, "_>S-": 0.0, "_>V": 0.066, "default": 0.035};
+const pcls = p => "aeiouAEIOU".includes(p) ? "V" : "mnN".includes(p) ? "N" : "lrRj".includes(p) ? "L" : "ptTkcC?".includes(p) ? "S-"
+  : "bdDgG".includes(p) ? "S+" : "fsSxh".includes(p) ? "F-" : "vzZ".includes(p) ? "F+" : "?";
+const off = typ => OFFSETS[typ] ?? OFFSETS.default;
+function correctBoundaries(words, phones) {
+  const ns = phones.filter(p => p.p !== "?");
+  words.forEach((w, k) => {
+    const ps = ns.filter(p => p.k === k);
+    if (!ps.length) return;
+    const pause = k === 0 || words[k - 1].e < w.s - 0.03, nextPause = k === words.length - 1 || words[k + 1].s > w.e + 0.03;
+    const prevP = ns[ns.indexOf(ps[0]) - 1];
+    ps.forEach((p, i) => { p.s0 = p.s - off((i === 0 ? (pause || !prevP ? "_" : pcls(prevP.p)) : pcls(ps[i - 1].p)) + ">" + pcls(p.p)); });
+    w.e0 = nextPause ? w.e - off(pcls(ps.at(-1).p) + ">_") : null;
+  });
+  let floor = 0;   // apply, keeping every phone at least 10 ms long
+  for (const p of ns) { p.s = Math.max(p.s0, floor); floor = p.s + 0.01; delete p.s0; }
+  words.forEach((w, k) => {
+    const ps = ns.filter(p => p.k === k); if (!ps.length) return;
+    const g = phones.find(p => p.k === k && p.p === "?");   // glottal stop: the 30 ms before the vowel
+    if (g) { g.e = ps[0].s; g.s = Math.max(0, g.e - 0.03); }
+    w.s = g ? g.s : ps[0].s;
+  });
+  words.forEach((w, k) => {
+    const ps = ns.filter(p => p.k === k); if (!ps.length) return;
+    w.e = w.e0 ?? words[k + 1].s; delete w.e0;
+    w.e = Math.max(w.e, ps.at(-1).s + 0.02);
+    ps.forEach((p, i) => { p.e = i + 1 < ps.length ? ps[i + 1].s : w.e; });
+  });
+  return phones;
+}
 // Phones of each word start/end exactly where the (snapped) word does.
 function fitPhones(phones, words) {
   for (const p of phones) { const w = words[p.k]; p.s = Math.min(Math.max(p.s, w.s), w.e); p.e = Math.min(Math.max(p.e, p.s), w.e); }
@@ -488,7 +522,7 @@ async function addTake(pi, audio) {
 async function align(take) {
   try {
     const { words, phones } = await forcedAlign(take.audio, tokens(take.text));
-    take.words = snap(words, take.audio); take.phones = fitPhones(phones, take.words);
+    take.words = snap(words, take.audio); take.phones = correctBoundaries(take.words, fitPhones(phones, take.words));
     take.feat = feats(take.audio); take.g2pv = G2PV; outCache = null;
   } catch (e) { take.state = "bad"; take.asr = "chyba zarovnání: " + e.message; status("Zarovnání selhalo: " + e.message, "bad"); }
   await dbPut(take); renderRec();
