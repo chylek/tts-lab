@@ -80,6 +80,7 @@
     <p class="mut">Klepni na slovo: uvidíš, z čeho je složené, a můžeš vynutit celé slovo z jiné nahrávky. Zelený okraj = navazuje na předchozí slovo bez střihu. Oranžové = složené z víc úseků (difony a delší kusy).</p>
     <div id="chips"></div>
     <div id="alts"></div>
+    <div id="sources"></div>
     <div id="synOut" class="mut"></div>
   </div>
 </section>
@@ -126,7 +127,7 @@
   </div>
   <div class="card">
     <b>Reference pro Pocket TTS</b>
-    <p class="mut">Pocket dostane tvoje přijaté nahrávky slepené do ~<span id="refSec"></span> s.</p>
+    <p class="mut" id="refInfo"></p>
     <div class="row"><button class="b" id="refPlay">▶ Přehrát referenci</button></div>
   </div>
   <div class="card">
@@ -145,8 +146,6 @@ import { sentencePhones, units as phUnits, ROMAN } from "./g2p.js";
 import { normalize, parseLexicon } from "./normalize.js";
 const SR = 24000;                       // stored/synth sample rate (= Pocket TTS output)
 const ASR_MODEL = "onnx-community/whisper-small_timestamped";
-const REF_SECONDS = 15;                 // Pocket voice reference. Tested 2026-12-13: 6-20 s fine, 30 s drops words, 60 s babbles
-                                        // (it is a prompt, not fine-tuning; the "1 min" of Lehečka et al. TSD 2024 was fine-tuning)
 const G2PV = 3;                         // bump when g2p.js or the alignment changes: takes get re-aligned
 const CER_OK = 0.15;                    // take accepted when Whisper's letters match the prompt this well
 const DEF_PROMPTS = `Dobré ráno, venku je pět stupňů a zataženo.
@@ -594,6 +593,7 @@ function renderRec() {
       ${t.asr ? `<div class="mut">${t.asrBy ?? "ASR"}: ${t.asr}</div>` : ""}<div class="w"></div>
       <div class="row" style="margin-top:6px"><button class="b" data-a="play">▶</button>
       ${t.state === "bad" && t.words ? '<button class="b" data-a="acc">Přijmout ručně</button>' : ""}
+      <button class="b" data-a="ref" title="použít jako vzor hlasu pro Pocket TTS">${t.ref ? "⭐" : "☆"} vzor hlasu</button>
       <button class="b" data-a="del">🗑</button></div>`;
     const fl = outliers();
     (t.words || []).forEach((w, k) => {
@@ -603,6 +603,7 @@ function renderRec() {
     });
     d.querySelector("[data-a=play]").onclick = () => play(t.audio);
     d.querySelector("[data-a=del]").onclick = async () => { await dbDel(t.id); takes = takes.filter(x => x !== t); renderRec(); };
+    d.querySelector("[data-a=ref]").onclick = async () => { t.ref = !t.ref; await dbPut(t); renderRec(); };
     const a = d.querySelector("[data-a=acc]"); if (a) a.onclick = async () => { t.state = "ok"; await dbPut(t); renderRec(); };
     $("takes").append(d);
   }
@@ -652,7 +653,7 @@ function phoneIndex() {
 // Boundaries: 2j = edge before phone j, 2j+1 = middle of phone j. Joins in the middle of a shared phone are
 // diphone-style (cost 1); a join on a phone edge (that diphone was never recorded) costs 3; a phone never
 // recorded at all becomes a short silence (cost 10).
-const READABLE = { A: "á", E: "é", I: "í", O: "ó", U: "ú", T: "ť", D: "ď", N: "ň", C: "č", S: "š", Z: "ž", R: "ř", x: "ch", G: "dž" };
+const READABLE = { "?": "ʔ", A: "á", E: "é", I: "í", O: "ó", U: "ú", T: "ť", D: "ď", N: "ň", C: "č", S: "š", Z: "ž", R: "ř", x: "ch", G: "dž" };
 function subword(P, idx) {
   const n = P.length, B = 2 * n + 1, cost = new Array(B).fill(Infinity), back = new Array(B).fill(null);
   if (!n) return [];
@@ -883,6 +884,20 @@ function concatDiphones(text, pins = {}) {
       const src = firstOf(u); if (src?.take && !W.from.includes(src.take)) W.from.push(src.take);
     }
   });
+  // pieces = runs of diphones taken contiguously from one recording; what the UI offers for re-recording
+  for (const phr of phrs) {
+    phr.runs = [];
+    phr.path.forEach((u, d) => {
+      if (u.parts) { for (const q of u.parts) if (q.take) phr.runs.push({ take: q.take, s: q.s, e: q.e, d0: d, d1: d }); return; }
+      const last = phr.runs.at(-1);
+      if (last && d > 0 && contig(phr.path[d - 1], u)) { last.e = u.e; last.d1 = d; } else phr.runs.push({ take: u.take, s: u.s, e: u.e, d0: d, d1: d });
+    });
+    phr.ks.forEach(k => {
+      const ds = phr.ph.map((p, i) => p.k === k ? i : -1).filter(i => i >= 0); if (!ds.length) return;
+      words[k].runs = phr.runs.filter(r => r.d1 >= ds[0] && r.d0 <= ds.at(-1) + 1).map(r => ({ ...r,
+        label: phr.ph.slice(Math.max(r.d0 - 1, ds[0]), Math.min(r.d1, ds.at(-1)) + 1).map(p => READABLE[p.p] ?? p.p).join("") }));
+    });
+  }
   return { engine: "diphone", toks, words, phrs, audio: renderDiphones(phrs) };
 }
 // Synthesis reads general text: numbers, dates, units, abbreviations, acronyms, loanwords -> words (normalize.js)
@@ -891,14 +906,30 @@ const concat = (text, pins) => { const said = spoken(text);
   return { ...(localStorage.engine === "word" ? concatWords(said, pins) : concatDiphones(said, pins)), said }; };
 
 // ---------- Pocket TTS (in the browser; voice cloned from your accepted takes) ----------
-function reference() {
-  const parts = [], gap = new Float32Array(Math.round(0.3 * SR)); let len = 0;
-  for (const t of usable()) {
-    if (len >= REF_SECONDS * SR) break;
-    const x = seg(t.audio, t.words[0].s - 0.05, t.words.at(-1).e + 0.1);
-    parts.push(x, gap); len += x.length + gap.length;
+// Voice reference for Pocket. Measured on the owner's takes (scripts/tts-lab/ref_experiment.py, ECAPA similarity to
+// held-out real takes; real vs real 0.69, another speaker 0.14): first takes + 0.3 s gaps 0.30, cleanest takes
+// (lowest CER) ~12 s + 0.15 s gaps + loudness 0.37 with the best intelligibility. Takes starred ⭐ override it.
+const REF_TARGET = 12, REF_MAX = 20;   // > ~25 s the model starts dropping words
+function refTakes() {
+  const U = usable(), starred = U.filter(t => t.ref);
+  const pool = starred.length ? starred : [...U].sort((a, b) => (a.cer ?? 0.5) - (b.cer ?? 0.5) || b.audio.length - a.audio.length);
+  const out = []; let sec = 0;
+  for (const t of pool) {
+    const d = t.words.at(-1).e - t.words[0].s + 0.15;
+    if (sec >= (starred.length ? REF_MAX : REF_TARGET) || sec + d > REF_MAX) break;
+    out.push(t); sec += d + 0.15;
   }
-  const y = new Float32Array(len); let p = 0; for (const x of parts) { y.set(x, p); p += x.length; }
+  return { takes: out, manual: !!starred.length };
+}
+function reference() {
+  const parts = [], gap = new Float32Array(Math.round(0.15 * SR));
+  for (const t of refTakes().takes) {
+    const x = seg(t.audio, t.words[0].s - 0.05, t.words.at(-1).e + 0.1).slice(), g = 0.07 / (rms(x) + 1e-6);   // ~-23 dBFS each
+    for (let i = 0; i < x.length; i++) x[i] = Math.max(-1, Math.min(1, x[i] * g));
+    parts.push(x, gap);
+  }
+  parts.pop();
+  const y = new Float32Array(parts.reduce((a, x) => a + x.length, 0)); let p = 0; for (const x of parts) { y.set(x, p); p += x.length; }
   return y;
 }
 // Pocket TTS runs in the browser (onnxruntime-web worker, Czech export ~213 MB, cached after the first load)
@@ -934,7 +965,7 @@ async function pocket(text) {
   text = spoken(text);
   const ref = reference();
   if (ref.length < SR * 3) throw new Error("Nejdřív nahraj aspoň pár vět (reference < 3 s).");
-  return pocketBrowser(text, ref, usable().slice(0, 12).map(t => t.id).join(",") + ":" + ref.length);
+  return pocketBrowser(text, ref, refTakes().takes.map(t => t.id).join(",") + ":" + ref.length);
 }
 async function werOf(text, audio) {
   const t = (await transcribe(audio)).text.trim();
@@ -961,7 +992,7 @@ function doSynth() {
   play(r.audio);
 }
 function doSynthDiphone(r) {
-  $("chips").innerHTML = ""; $("alts").innerHTML = "";
+  $("chips").innerHTML = ""; $("alts").innerHTML = ""; $("sources").innerHTML = "";
   r.words.forEach((W, k) => {
     const c = document.createElement("span");
     c.className = "chip" + (W.gap ? " miss" : W.pieces > 1 ? " sub" : "") + (synPins[k] ? " pin" : "") + (W.joinPrev ? " join" : "");
@@ -972,13 +1003,44 @@ function doSynthDiphone(r) {
   const cuts = r.phrs.reduce((a, phr) => a + phr.path.filter((u, d) => d && !contig(phr.path[d - 1], u)).length + phr.path.reduce((b, u) => b + (u.parts ? u.parts.length - 1 : 0), 0), 0);
   const whole = r.words.filter(W => W.pieces === 1 && !W.gap).length;
   $("synOut").textContent = `${(r.audio.length / SR).toFixed(1)} s · ${cuts} střihů · ${whole}/${r.words.length} slov vcelku z jedné nahrávky`;
+  showSources(r);
   if (r.said !== $("synText").value.trim()) $("synOut").textContent += ` · čte se: „${r.said}“`;
   play(r.audio);
 }
+// Jump to a recording's sentence in the Recording tab, to re-record it.
+function goRecord(take) {
+  let i = prompts.indexOf(take.text);
+  if (i < 0) { prompts.push(take.text); localStorage.prompts = prompts.join("\n"); i = prompts.length - 1; }   // from an older sentence set
+  cur = i; document.querySelector("header button[data-tab=rec]").click(); renderRec();
+  status("Nahraj větu znovu; starou nahrávku smaž 🗑, jinak zůstanou obě.", "ok");
+}
+const srcSnippet = (t, s, e) => t.words.filter(w => w.e > s + 0.01 && w.s < e - 0.01).map(w => w.raw).join(" ");
+function pieceRow(take, s, e, label) {
+  const d = document.createElement("div"); d.className = "alt";
+  d.innerHTML = `<span>${label ? `<b>${label}</b> ` : ""}<span class="mut">z „${srcSnippet(take, s, e)}“ (${take.text.slice(0, 50)}${take.text.length > 50 ? "…" : ""})</span></span>
+    <span class="row"><button class="b">▶</button><button class="b">🎙 Nahrát znovu</button></span>`;
+  const [pb, rb] = d.querySelectorAll("button");
+  pb.onclick = () => play(seg(take.audio, s - PAD, e + PAD)); rb.onclick = () => goRecord(take);
+  return d;
+}
+function showSources(r) {   // every recording the sentence was built from, most pieces first
+  const by = new Map();
+  for (const phr of r.phrs) for (const run of phr.runs) { const v = by.get(run.take) || { n: 0, sec: 0 }; v.n++; v.sec += run.e - run.s; by.set(run.take, v); }
+  $("sources").innerHTML = `<details><summary class="mut">Použité nahrávky (${by.size}) – kterou nahrát znovu</summary></details>`;
+  const box = $("sources").querySelector("details");
+  [...by].sort((a, b) => b[1].n - a[1].n).forEach(([t, v]) => {
+    const d = document.createElement("div"); d.className = "alt";
+    d.innerHTML = `<span class="mut">${v.n}× · ${v.sec.toFixed(1)} s · ${t.text}</span><span class="row"><button class="b">▶</button><button class="b">🎙</button></span>`;
+    const [pb, rb] = d.querySelectorAll("button"); pb.onclick = () => play(t.audio); rb.onclick = () => goRecord(t);
+    box.append(d);
+  });
+}
 function showAltsDiphone(k) {
   const r = synLast, W = r.words[k], occ = wordOccurrences(W.phones);
-  $("alts").innerHTML = `<p class="mut">„${W.raw}“: ${W.pieces === 1 ? "vcelku z jedné nahrávky" : `složené z ${W.pieces} úseků`}${W.from.length ? " (z: " + W.from.map(t => "„" + t.text.slice(0, 40) + "…“").join(", ") + ")" : ""}.</p>`;
-  if (!occ.length) $("alts").innerHTML += `<p class="mut">Celé tohle slovo v nahrávkách nemáš, skládá se z difonů.</p>`;
+  $("alts").innerHTML = `<p class="mut">„${W.raw}“: ${W.pieces === 1 ? "vcelku z jedné nahrávky" : `složené z ${W.pieces} úseků`}. Úseky (kus slova, odkud je):</p>`;
+  for (const run of W.runs || []) $("alts").append(pieceRow(run.take, run.s, run.e, run.label));
+  if (occ.length) $("alts").insertAdjacentHTML("beforeend", `<p class="mut">Celé slovo v nahrávkách (vynutit):</p>`);
+  else $("alts").insertAdjacentHTML("beforeend", `<p class="mut">Celé tohle slovo v nahrávkách nemáš, skládá se z difonů.</p>`);
   for (const o of occ) {
     const d = document.createElement("div"), sel = synPins[k]?.take === o.take && synPins[k]?.i0 === o.i0; d.className = "alt";
     d.innerHTML = `<span>${sel ? "●" : "○"} <span class="mut">${o.take.words.map((w, i) => i === o.k ? `<b style="color:var(--fg)">${w.raw}</b>` : w.raw).join(" ")}</span></span>
@@ -1078,7 +1140,10 @@ $("abGo").onclick = async () => {
 // ---------- Data tab ----------
 function renderData() {
   $("promptsTa").value = prompts.join("\n"); $("testsTa").value = tests.join("\n"); $("lexTa").value = localStorage.lex || "";
-  $("refSec").textContent = (reference().length / SR).toFixed(0);
+  const rt = refTakes();
+  $("refInfo").textContent = `Pocket dostane ${(reference().length / SR).toFixed(0)} s z ${rt.takes.length} nahrávek: ${rt.manual ? "tvůj výběr ⭐" : "automaticky nejčistší (nejnižší CER)"}. `
+    + (reference().length < 6 * SR ? "Je to málo, přidej ⭐ dalším nahrávkám (ideál 10–20 s). " : "")
+    + "Víc není lepší: nad ~25 s model začne vynechávat slova. Vlastní výběr: ⭐ u nahrávky v záložce Nahrávání.";
   document.querySelector(`input[name=asr][value=${localStorage.asr === "openai" ? "openai" : "whisper"}]`).checked = true;
   $("keyBox").hidden = localStorage.asr !== "openai";
   $("oaKey").value = getKey(); $("oaRemember").checked = !!localStorage.getItem(KEY);
