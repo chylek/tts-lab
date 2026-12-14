@@ -101,6 +101,8 @@
     <b>Testovací věty</b> <span class="mut">(nové kombinace nahraných slov)</span>
     <textarea id="testsTa" style="min-height:120px"></textarea>
     <div class="row" style="margin-top:8px"><button class="b pri" id="saveP">Uložit</button><button class="b" id="setCov">Sada: pokrytí difonů</button><button class="b" id="setHome">Sada: domácí hlášky</button></div>
+    <b>Výslovnost</b> <span class="mut">(slovo = jak se čte, jeden řádek na slovo; přebije vestavěná pravidla)</span>
+    <textarea id="lexTa" style="min-height:90px" placeholder="Enyaq = enyak&#10;Netflix = netflix&#10;Šrámek = šrámek"></textarea>
     <p class="mut">Pokrytí difonů: věty z <a href="https://tatoeba.org" style="color:var(--acc)">Tatoeba</a> (CC-BY 2.0 FR), seřazené tak, aby první věty pokryly co nejvíc difonů a další přidávaly nové trifony.</p>
   </div>
   <div class="card">
@@ -140,6 +142,7 @@
 
 <script type="module">
 import { sentencePhones, units as phUnits, ROMAN } from "./g2p.js";
+import { normalize, parseLexicon } from "./normalize.js";
 const SR = 24000;                       // stored/synth sample rate (= Pocket TTS output)
 const ASR_MODEL = "onnx-community/whisper-small_timestamped";
 const REF_SECONDS = 15;                 // Pocket voice reference. Tested 2026-12-13: 6-20 s fine, 30 s drops words, 60 s babbles
@@ -882,7 +885,10 @@ function concatDiphones(text, pins = {}) {
   });
   return { engine: "diphone", toks, words, phrs, audio: renderDiphones(phrs) };
 }
-const concat = (text, pins) => localStorage.engine === "word" ? concatWords(text, pins) : concatDiphones(text, pins);
+// Synthesis reads general text: numbers, dates, units, abbreviations, acronyms, loanwords -> words (normalize.js)
+const spoken = text => normalize(text, parseLexicon(localStorage.lex));
+const concat = (text, pins) => { const said = spoken(text);
+  return { ...(localStorage.engine === "word" ? concatWords(said, pins) : concatDiphones(said, pins)), said }; };
 
 // ---------- Pocket TTS (in the browser; voice cloned from your accepted takes) ----------
 function reference() {
@@ -925,6 +931,7 @@ async function pocketBrowser(text, ref, refKey) {
   return y;   // already 24 kHz = SR
 }
 async function pocket(text) {
+  text = spoken(text);
   const ref = reference();
   if (ref.length < SR * 3) throw new Error("Nejdřív nahraj aspoň pár vět (reference < 3 s).");
   return pocketBrowser(text, ref, usable().slice(0, 12).map(t => t.id).join(",") + ":" + ref.length);
@@ -965,6 +972,7 @@ function doSynthDiphone(r) {
   const cuts = r.phrs.reduce((a, phr) => a + phr.path.filter((u, d) => d && !contig(phr.path[d - 1], u)).length + phr.path.reduce((b, u) => b + (u.parts ? u.parts.length - 1 : 0), 0), 0);
   const whole = r.words.filter(W => W.pieces === 1 && !W.gap).length;
   $("synOut").textContent = `${(r.audio.length / SR).toFixed(1)} s · ${cuts} střihů · ${whole}/${r.words.length} slov vcelku z jedné nahrávky`;
+  if (r.said !== $("synText").value.trim()) $("synOut").textContent += ` · čte se: „${r.said}“`;
   play(r.audio);
 }
 function showAltsDiphone(k) {
@@ -1056,7 +1064,7 @@ $("abGo").onclick = async () => {
       const rec = { text, win, n: usable().length, t: Date.now() }, v = votes(); v.push(rec); localStorage.votes = JSON.stringify(v); renderTally();
       box.querySelector(".res").textContent = `A = ${sys[0] === "concat" ? "konkatenace" : "Pocket TTS"}, B = ${sys[1] === "concat" ? "konkatenace" : "Pocket TTS"}. ${asrName()} počítá srozumitelnost…`;
       try {
-        const [wa, wb] = [await werOf(text, aud[0]), await werOf(text, aud[1])];
+        const [wa, wb] = [await werOf(spoken(text), aud[0]), await werOf(spoken(text), aud[1])];
         rec.cer = { [sys[0]]: wa.cer, [sys[1]]: wb.cer };
         const v2 = votes(); v2[v2.length - 1] = rec; localStorage.votes = JSON.stringify(v2); renderTally();
         box.querySelector(".res").innerHTML += `<br>A: „${wa.text}“ (CER ${(wa.cer * 100).toFixed(0)} %)<br>B: „${wb.text}“ (CER ${(wb.cer * 100).toFixed(0)} %)`;
@@ -1069,7 +1077,7 @@ $("abGo").onclick = async () => {
 
 // ---------- Data tab ----------
 function renderData() {
-  $("promptsTa").value = prompts.join("\n"); $("testsTa").value = tests.join("\n");
+  $("promptsTa").value = prompts.join("\n"); $("testsTa").value = tests.join("\n"); $("lexTa").value = localStorage.lex || "";
   $("refSec").textContent = (reference().length / SR).toFixed(0);
   document.querySelector(`input[name=asr][value=${localStorage.asr === "openai" ? "openai" : "whisper"}]`).checked = true;
   $("keyBox").hidden = localStorage.asr !== "openai";
@@ -1085,12 +1093,12 @@ $("recheck").onclick = async () => { const bad = takes.filter(t => t.state === "
   status(`Hotovo: přijato ${bad.filter(t => t.state === "ok").length} z ${bad.length}.`, "ok"); };
 $("oaForget").onclick = () => { forgetKey(); renderData(); status("Klíč smazán.", "ok"); };
 $("saveP").onclick = () => { prompts = lines($("promptsTa").value); tests = lines($("testsTa").value);
-  localStorage.prompts = prompts.join("\n"); localStorage.tests = tests.join("\n"); renderRec(); status("Uloženo.", "ok"); };
+  localStorage.prompts = prompts.join("\n"); localStorage.tests = tests.join("\n"); localStorage.lex = $("lexTa").value; renderRec(); status("Uloženo.", "ok"); };
 $("setCov").onclick = () => { [$("promptsTa").value, $("testsTa").value] = PRESETS.cov; };
 $("setHome").onclick = () => { [$("promptsTa").value, $("testsTa").value] = PRESETS.home; };
 $("refPlay").onclick = () => play(reference());
 $("exp").onclick = () => {
-  const data = { v: 1, prompts, tests, votes: votes(), swaps: JSON.parse(localStorage.swaps || "[]"),
+  const data = { v: 1, prompts, tests, lex: localStorage.lex || "", votes: votes(), swaps: JSON.parse(localStorage.swaps || "[]"),
     takes: takes.map(({ feat, ...t }) => ({ ...t, audio: b64(wav(t.audio)) })) };
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
   a.download = `tts-lab-${new Date().toISOString().slice(0, 10)}.json`; a.click();
@@ -1104,6 +1112,7 @@ $("imp").onchange = async e => {
     if (d.tests) { tests = d.tests; localStorage.tests = tests.join("\n"); }
     if (d.votes) localStorage.votes = JSON.stringify(d.votes);
     if (d.swaps) localStorage.swaps = JSON.stringify(d.swaps);
+    if (d.lex) localStorage.lex = d.lex;
     takes = await dbAll(); renderRec(); renderData(); status(`Importováno ${d.takes.length} nahrávek.`, "ok");
   } catch (err) { status("Import selhal: " + err.message, "bad"); }
 };
@@ -1125,7 +1134,7 @@ takes = await dbAll();
 for (const t of takes) if (t.state === "asr") t.state = "new";   // older versions
 (async () => { for (const t of takes.filter(t => t.g2pv !== G2PV && t.state !== "bad")) await align(t); })();   // new or older G2P
 renderRec();
-window.ttslab = { concatDiphones, concatWords, diphoneIndex, pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, subword, phoneIndex };  // for console/tests
+window.ttslab = { spoken, concatDiphones, concatWords, diphoneIndex, pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, subword, phoneIndex };  // for console/tests
 </script>
 </body>
 </html>

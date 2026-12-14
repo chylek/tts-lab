@@ -15,8 +15,11 @@ optional OpenAI speech recognition with your own key).
   forced aligner (transformers.js) gives word and phone boundaries.
 - **Check:** Whisper-small in the browser (or OpenAI `gpt-transcribe`, bring your own key) compares each take
   with its text; run it in one batch when you're done recording.
-- **Concatenative synthesis:** Viterbi unit selection over whole words; words you never recorded are built
-  from the longest recorded phone sequences, cut in the middle of a phone (diphone-style). Join cost from
+- **Text normalisation** (`normalize.js`): numbers with gender/plural agreement, dates, times, decimals,
+  currencies and units, abbreviations, spelled-out acronyms, symbols, loanwords with hard di/ti/ni, rough English
+  respelling, plus your own pronunciation lexicon ("word = how it is read") in the Data tab.
+- **Concatenative synthesis:** ARTIC-style diphone unit selection: one Viterbi over mid-phone-to-mid-phone units,
+  neighbours in a recording join for free, so whole words and phrases come out by themselves. Join cost from
   energy, F0 and MFCC, phrase-type target on phrase-final words, an anomaly badge for badly aligned units
   (ideas from the ARTIC papers of the University of West Bohemia). You can swap any unit by hand.
 - **Pocket TTS:** the Czech model ([vvolhejn/pocket-tts-czech](https://huggingface.co/vvolhejn/pocket-tts-czech))
