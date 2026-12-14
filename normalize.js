@@ -11,12 +11,14 @@ const HUND = ["", "sto", "dvě stě", "tři sta", "čtyři sta", "pět set", "š
 const G12 = { m: ["jeden", "dva"], f: ["jedna", "dvě"], n: ["jedno", "dvě"], c: ["jedna", "dva"] };   // c = counting form
 const few = x => x >= 2 && x <= 4;
 
+// Gender (jeden/jedna/jedno, dva/dvě) only for exactly 1 and 2; compounds take the counting form:
+// "dvacet jedna procent", "dvacet dva korun".
 function under1000(x, g = "c") {
+  if (x === 1 || x === 2) return G12[g][x - 1];
   const h = Math.floor(x / 100), r = x % 100, out = [];
   if (h) out.push(HUND[h]);
-  if (r && (r === 1 || r === 2) && !h) out.push(G12[g][r - 1]);
-  else if (r && r < 20) out.push(r <= 2 ? G12[g][r - 1] : ONES[r]);
-  else if (r) { out.push(TENS[Math.floor(r / 10)]); if (r % 10) out.push(r % 10 <= 2 ? G12[g][r % 10 - 1] : ONES[r % 10]); }
+  if (r && r < 20) out.push(ONES[r]);
+  else if (r) { out.push(TENS[Math.floor(r / 10)]); if (r % 10) out.push(ONES[r % 10]); }
   return out.join(" ");
 }
 export function cardinal(n, g = "c") {
@@ -44,30 +46,30 @@ export function ordinal(n, genitive = false) {
 }
 
 const MONTHS = "ledna února března dubna května června července srpna září října listopadu prosince".split(" ");
-// unit: [1, 2-4 (and decimals), 5+, gender]
+// unit: [1, 2-4, 5+, gender, genitive singular (after a decimal: "jedna celá pět litru"); missing = same as 2-4]
 const UNITS = {
   "%": ["procento", "procenta", "procent", "n"], "°C": ["stupeň", "stupně", "stupňů", "m"], "°": ["stupeň", "stupně", "stupňů", "m"],
   "Kč": ["koruna", "koruny", "korun", "f"], ",-": ["koruna", "koruny", "korun", "f"], "€": ["euro", "eura", "eur", "n"],
-  "EUR": ["euro", "eura", "eur", "n"], "$": ["dolar", "dolary", "dolarů", "m"], "km/h": ["kilometr za hodinu", "kilometry za hodinu", "kilometrů za hodinu", "m"],
-  km: ["kilometr", "kilometry", "kilometrů", "m"], kg: ["kilogram", "kilogramy", "kilogramů", "m"], cm: ["centimetr", "centimetry", "centimetrů", "m"],
-  mm: ["milimetr", "milimetry", "milimetrů", "m"], m: ["metr", "metry", "metrů", "m"], l: ["litr", "litry", "litrů", "m"],
+  "EUR": ["euro", "eura", "eur", "n"], "$": ["dolar", "dolary", "dolarů", "m", "dolaru"], "km/h": ["kilometr za hodinu", "kilometry za hodinu", "kilometrů za hodinu", "m", "kilometru za hodinu"],
+  km: ["kilometr", "kilometry", "kilometrů", "m", "kilometru"], kg: ["kilogram", "kilogramy", "kilogramů", "m", "kilogramu"], cm: ["centimetr", "centimetry", "centimetrů", "m", "centimetru"],
+  mm: ["milimetr", "milimetry", "milimetrů", "m", "milimetru"], m: ["metr", "metry", "metrů", "m", "metru"], l: ["litr", "litry", "litrů", "m", "litru"],
   h: ["hodina", "hodiny", "hodin", "f"], min: ["minuta", "minuty", "minut", "f"], kWh: ["kilowatthodina", "kilowatthodiny", "kilowatthodin", "f"],
-  kW: ["kilowatt", "kilowatty", "kilowattů", "m"], W: ["watt", "watty", "wattů", "m"], MB: ["megabajt", "megabajty", "megabajtů", "m"],
-  GB: ["gigabajt", "gigabajty", "gigabajtů", "m"], ks: ["kus", "kusy", "kusů", "m"],
+  kW: ["kilowatt", "kilowatty", "kilowattů", "m", "kilowattu"], W: ["watt", "watty", "wattů", "m", "wattu"], MB: ["megabajt", "megabajty", "megabajtů", "m", "megabajtu"],
+  GB: ["gigabajt", "gigabajty", "gigabajtů", "m", "gigabajtu"], ks: ["kus", "kusy", "kusů", "m", "kusu"],
 };
 // nouns right after a bare number that need feminine/neuter "jedna/jedno, dvě"
 const FEM = /^(hodin|minut|sekund|korun|osob|žen|dív|holk|koč|knih|kart|stran|vět|věc|noc|tabl|lahv|láhv|sklenic|židl|postel|míst?n|zprá|otázk|odpověd|chyb|vteř|etap|kolej|škol|tříd)/;
 const NEUT = /^(procent|eur|aut|kol|slov|měst|oken|ok[eo]n|vejc|vajíč|dít|děv|letadl|kuřat|zvířat|jabl|pravidl|čísl)/;
 const genderOf = next => FEM.test(next) ? "f" : NEUT.test(next) ? "n" : "c";
 
-const unitForm = (val, isDec, u) => { const U = UNITS[u]; const a = Math.abs(val); return isDec || few(a) ? U[1] : a === 1 ? U[0] : U[2]; };
+const unitForm = (val, isDec, u) => { const U = UNITS[u], a = Math.abs(val); return isDec ? U[4] ?? U[1] : few(a) ? U[1] : a === 1 ? U[0] : U[2]; };
 function numberWords(str, g = "c") {   // "3,5" "-12" "10 000" -> words
   const neg = /^[-−]/.test(str); str = str.replace(/^[-−]/, "").replace(/[  ]/g, "");
   const [i, d] = str.split(/[,.]/);
   if (i.length > 12 || (i.length > 1 && i[0] === "0" && !d)) return (neg ? "minus " : "") + [...i].map(c => ONES[+c]).join(" ");   // phone numbers, codes
   const n = +i;
   if (!d) return (neg ? "minus " : "") + cardinal(n, g);
-  const cele = n === 1 ? "celá" : few(n) ? "celé" : "celých";
+  const cele = n <= 1 ? "celá" : few(n) ? "celé" : "celých";   // "nula celá pět", "jedna celá pět"
   return (neg ? "minus " : "") + cardinal(n, "f") + " " + cele + " " + (d[0] === "0" ? [...d].map(c => ONES[+c]).join(" ") : cardinal(+d));
 }
 
@@ -124,45 +126,55 @@ export function parseLexicon(text) {
   return lex;
 }
 
+// Words produced here (numbers, units, abbreviations, lexicon) are marked so the final English/loanword pass
+// leaves them alone ("kilowatthodiny" must not become "kilovattodini").
+const MARK = "\u0002", P = str => str.replace(/\p{L}+/gu, MARK + "$&");
+
 export function normalize(text, userLex = {}) {
   let s = " " + text.replace(/[  ]/g, " ") + " ";
   const lex = { ...LEXICON, ...userLex };
   // multi-word user/lexicon entries first
-  for (const [k, v] of Object.entries(lex)) if (/[ -]/.test(k)) s = s.replace(new RegExp(`(?<=[\\s(„"])${k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\\s,.!?;:)“"])`, "gi"), v);
+  for (const [k, v] of Object.entries(lex)) if (/[ -]/.test(k)) s = s.replace(new RegExp(`(?<=[\\s(„"])${k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\\s,.!?;:)“"])`, "gi"), P(v));
   for (const [k, v] of Object.entries(ABBR)) {   // "např." also as "Např." at a sentence start
     const esc = k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), pat = /^\p{Ll}/u.test(k) ? `[${k[0]}${k[0].toUpperCase()}]${esc.slice(1)}` : esc;
-    s = s.replace(new RegExp(`(?<=[\\s(„"])${pat}(?=\\s|$)`, "gu"), v + (PREFIX_ABBR.test(k) ? "" : "\u0001"));
+    s = s.replace(new RegExp(`(?<=[\\s(„"])${pat}(?=\\s|$)`, "gu"), P(v) + (PREFIX_ABBR.test(k) ? "" : "\u0001"));
   }
   s = s.replace(/\u0001(\s*)(?=\p{Lu}\p{Ll}|\s*$)/gu, ".$1").replace(/\u0001/g, "");   // "atd. Pak" / end keep the full stop
+  s = s.replace(/(\d)(\p{Lu})(?![\p{L}])/gu, (m, d, L) => d + " " + P(LETTERS[L] || L));   // 3D -> tři dé
   s = s.replace(/(\p{L})(\d)/gu, "$1 $2").replace(/(\d)(\p{L}{2,})/gu, "$1 $2").replace(/(\p{L})-(\d)/gu, "$1 $2");   // COVID-19, iPhone15
   // dates: 24. 12. 2026 / 24.12. / 1. května
   s = s.replace(/(?<![\d,.])(\d{1,2})\.\s?(\d{1,2})\.(?:\s?(\d{4}))?/g, (m, d, mo, y) =>
-    +d >= 1 && +d <= 31 && +mo >= 1 && +mo <= 12 ? ordinal(+d, true) + " " + MONTHS[mo - 1] + (y ? " " + cardinal(+y) : "") : m);
-  s = s.replace(/(?<![\d,.])(\d{1,2})\.\s(ledna|února|března|dubna|května|června|července|srpna|září|října|listopadu|prosince)/g, (m, d, mo) => ordinal(+d, true) + " " + mo);
+    +d >= 1 && +d <= 31 && +mo >= 1 && +mo <= 12 ? P(ordinal(+d, true) + " " + MONTHS[mo - 1] + (y ? " " + cardinal(+y) : "")) : m);
+  s = s.replace(/(?<![\d,.])(\d{1,2})\.\s(ledna|února|března|dubna|května|června|července|srpna|září|října|listopadu|prosince)/g, (m, d, mo) => P(ordinal(+d, true)) + " " + mo);
   // times 14:30
-  s = s.replace(/(?<!\d)(\d{1,2}):(\d{2})(?!\d)/g, (m, h, mm) => cardinal(+h, "c") + (mm === "00" ? "" : " " + (mm[0] === "0" ? "nula " + ONES[+mm[1]] : cardinal(+mm))));
+  s = s.replace(/(?<!\d)(\d{1,2}):(\d{2})(?!\d)/g, (m, h, mm) => P(cardinal(+h, "c") + (mm === "00" ? "" : " " + (mm[0] === "0" ? "nula " + ONES[+mm[1]] : cardinal(+mm)))));
   // currency before the number: $5, € 10
   s = s.replace(/(\$|€)\s?(\d[\d  ]*(?:[,.]\d+)?)/g, (m, u, n) => n.trimEnd() + " " + u + n.slice(n.trimEnd().length));
-  // numbers with units
   const UNIT_RE = Object.keys(UNITS).sort((a, b) => b.length - a.length).map(u => u.replace(/[.*+?^${}()|[\]\\$/]/g, "\\$&")).join("|");
+  // phone numbers: 777123456, 777 123 456, +420 777 123 456 -> in threes; not amounts (unit after it) or round
+  // numbers written with spaces ("120 000 000")
+  const threes = (a, b, c) => [a, b, c].map(x => numberWords(x)).join(", ");
+  s = s.replace(/\+[  ]?420[  ]?(\d{3})[  ]?(\d{3})[  ]?(\d{3})(?!\d)/g, (m, a, b, c) => P("plus čtyři sta dvacet, " + threes(a, b, c)));
+  s = s.replace(new RegExp(`(?<![\\d,.]|\\d[  ])([1-9]\\d{2})([  ]?)(\\d{3})\\2(\\d{3})(?!\\d|[,.]\\d|[  ]\\d|[  ]?(?:${UNIT_RE})(?![\\p{L}]))`, "gu"),
+    (m, a, sp, b, c) => sp && b === "000" && c === "000" ? m : P(threes(a, b, c)));
+  // numbers with units
   s = s.replace(new RegExp(`([-−]?\\d{1,3}(?:[  ]\\d{3})+|[-−]?\\d+)([,.]\\d+)?\\s?(${UNIT_RE})(?![\\p{L}])`, "gu"), (m, i, d, u) => {
     const val = +i.replace(/[  −-]/g, ""), U = UNITS[u];
-    return numberWords(i + (d || ""), d ? "f" : U[3]) + " " + unitForm(val, !!d, u);
+    return P(numberWords(i + (d || ""), d ? "f" : U[3]) + " " + unitForm(val, !!d, u));
   });
   // ordinals: "5. místo", "21. století" (a number with a dot followed by a lower-case word)
-  s = s.replace(/(?<![\d,.])(\d{1,3})\.(?=\s+\p{Ll})/gu, (m, n) => ordinal(+n));
-  // 9 digits in one run: a phone number, read in threes ("602123456" -> šest set dva, sto dvacet tři, ...)
-  s = s.replace(/(?<![\d,.])(\d{3})(\d{3})(\d{3})(?!\d|[,.]\d)/g, (m, a, b, c) => [a, b, c].map(x => numberWords(x)).join(", "));
+  s = s.replace(/(?<![\d,.])(\d{1,3})\.(?=\s+\p{Ll})/gu, (m, n) => P(ordinal(+n)));
   // remaining numbers; gender from the next word
-  s = s.replace(/([-−]?\d{1,3}(?:[  ]\d{3})+|[-−]?\d+)([,.]\d+)?(?=(\s+(\p{L}+))?)/gu, (m, i, d, _, next) => numberWords(i + (d || ""), d ? "f" : genderOf((next || "").toLowerCase())));
+  s = s.replace(/([-−]?\d{1,3}(?:[  ]\d{3})+|[-−]?\d+)([,.]\d+)?(?=(\s+\u0002?(\p{L}+))?)/gu, (m, i, d, _, next) => P(numberWords(i + (d || ""), d ? "f" : genderOf((next || "").toLowerCase()))));
   // symbols
   s = s.replace(/&/g, " a ").replace(/\+/g, " plus ").replace(/=/g, " rovná se ").replace(/@/g, " zavináč ").replace(/#/g, " mřížka ")
     .replace(/[()[\]{}:;–—]/g, ", ").replace(/…/g, ".").replace(/[„“"«»*_~^|\\]/g, " ").replace(/\//g, " ").replace(/(\p{L})-(\p{L})/gu, "$1 $2");
   // acronyms spelled out (unless read as a word or in the lexicon)
   s = s.replace(/(?<![\p{L}])([A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]{2,6})(?![\p{L}])/gu, m =>
-    WORD_ACRO.has(m) ? m.toLowerCase() : lex[m.toLowerCase()] ?? [...m].map(c => LETTERS[c] || c).join(" "));
+    P(WORD_ACRO.has(m) ? m.toLowerCase() : lex[m.toLowerCase()] ?? [...m].map(c => LETTERS[c] || c).join(" ")));
   // words: lexicon respelling, English, hard loans
-  s = s.replace(/\p{L}+/gu, w => {
+  s = s.replace(/\u0002?\p{L}+/gu, w => {
+    if (w[0] === MARK) return w.slice(1).toLowerCase();
     const lw = w.toLowerCase();
     if (lex[lw]) return lex[lw];
     return hardLoans(english(lw));
