@@ -26,6 +26,11 @@ optional OpenAI speech recognition with your own key).
   exported to ONNX ([Failing9617/pocket-tts-czech-onnx](https://huggingface.co/Failing9617/pocket-tts-czech-onnx),
   ~213 MB, downloaded once) and run with onnxruntime-web in a worker, voice cloned from ~15 s of your takes.
 
+- **kNN-VC** ([bshall/knn-vc](https://github.com/bshall/knn-vc)): Pocket's output is converted into your own voice by
+  replacing every 20 ms frame of its WavLM features with the mean of the 4 most similar frames from your recordings,
+  then vocoding (ONNX at [Failing9617/knn-vc-wavlm6-onnx](https://huggingface.co/Failing9617/knn-vc-wavlm6-onnx), ~193 MB).
+  On the author's takes it lifted speaker similarity (ECAPA) from 0.40 to 0.52 (real recordings: 0.69).
+
 ## Run locally
 `python3 server.py 8000` serves the app with the COOP/COEP headers multi-threading needs (on GitHub Pages
 `coi-serviceworker.js` adds them). The microphone needs HTTPS or localhost.
@@ -37,5 +42,6 @@ optional OpenAI speech recognition with your own key).
   `pocket-worker.js`): CC-BY 4.0. Training data ParCzech4Speech (ÚFAL, Charles University), CC-BY 4.0.
 - Prompt sentences: [Tatoeba](https://tatoeba.org), CC-BY 2.0 FR.
 - [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker): MIT, Guido Zuidhof.
+- kNN-VC (Stellenbosch University) and WavLM (Microsoft): MIT.
 - Models loaded at runtime: Whisper-small (OpenAI, MIT) and MMS-300m forced aligner (Meta, CC-BY-NC 4.0)
   via [transformers.js](https://github.com/huggingface/transformers.js).

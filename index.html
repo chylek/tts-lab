@@ -75,6 +75,7 @@
       <button class="b" id="synRand">🎲 Testovací věta</button>
       <button class="b" id="pocketBtn">Pocket TTS</button>
     </div>
+    <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="knnvc"> Pocket převést do mého hlasu (kNN-VC: každý kousek nahradí nejpodobnějším z tvých nahrávek; poprvé stáhne ~190 MB)</label>
     <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="oldEngine"> Starý výběr po slovech (jen pro porovnání; nově se vybírají difony a celá slova vyjdou sama)</label>
     <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="joinF"> Cena spoje podle F0 + spektra (ARTIC); vypnuto = každý spoj stojí stejně</label>
     <p class="mut">Klepni na slovo: uvidíš, z čeho je složené, a můžeš vynutit celé slovo z jiné nahrávky. Zelený okraj = navazuje na předchozí slovo bez střihu. Oranžové = složené z víc úseků (difony a delší kusy).</p>
@@ -226,13 +227,22 @@ const dbPut = take => tx("readwrite", s => s.put(take));
 const dbDel = id => tx("readwrite", s => s.delete(id));
 
 // ---------- audio helpers ----------
-async function resample(x, from, to) {
+// Windowed-sinc resampler (Hann, 16 zero crossings). OfflineAudioContext resampling was too crude: it cancelled
+// kNN-VC's whole gain (ECAPA 0.493 -> 0.533 after switching) and aliased every recording on 48 -> 24 kHz.
+function resampleSinc(x, from, to, W = 16) {
   if (from === to) return x;
-  const oc = new OfflineAudioContext(1, Math.ceil(x.length * to / from), to);
-  const b = oc.createBuffer(1, x.length, from); b.copyToChannel(x, 0);
-  const s = oc.createBufferSource(); s.buffer = b; s.connect(oc.destination); s.start();
-  return (await oc.startRendering()).getChannelData(0).slice();
+  const step = from / to, fc = Math.min(1, to / from), H = Math.ceil(W / fc), n = Math.floor(x.length * to / from), y = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i * step, c = Math.floor(t); let acc = 0, ws = 0;
+    for (let k = Math.max(0, c - H + 1); k <= Math.min(x.length - 1, c + H); k++) {
+      const d = t - k, a = Math.PI * fc * d, h = (d === 0 ? 1 : Math.sin(a) / a) * (0.5 + 0.5 * Math.cos(Math.PI * d / H));
+      acc += x[k] * h; ws += h;
+    }
+    y[i] = ws ? acc / ws : 0;
+  }
+  return y;
 }
+const resample = async (x, from, to) => resampleSinc(x, from, to);
 async function decode(arrayBuf) {
   const b = await ctx().decodeAudioData(arrayBuf);
   const x = b.getChannelData(0);
@@ -961,11 +971,72 @@ async function pocketBrowser(text, ref, refKey) {
   const y = new Float32Array(parts.reduce((a, x) => a + x.length, 0)); let p = 0; for (const x of parts) { y.set(x, p); p += x.length; }
   return y;   // already 24 kHz = SR
 }
+// ---------- kNN-VC: turn Pocket's output into the speaker's own voice (knnvc-worker.js) ----------
+// Measured on the owner's takes (scripts/tts-lab/knnvc_experiment.py): ECAPA similarity 0.40 -> 0.52 (real 0.69).
+const KNNVC_MODEL = "https://huggingface.co/Failing9617/knn-vc-wavlm6-onnx/resolve/main/";   // export_knnvc.py output
+const MATCH_MAX_MIN = 8;               // kNN-VC gains little beyond ~8 min of matching speech
+const KNNV = 2;                        // bump to recompute cached features (2: sinc resampling)
+let kw, kwReady, kwSeq = 0, matchKey = "";
+const kwWait = new Map();
+function knnWorker() {
+  return kwReady ||= new Promise((res, rej) => {
+    kw = new Worker("knnvc-worker.js", { type: "module" });
+    kw.onmessage = ({ data: m }) => {
+      if (m.type === "progress") { $("prog").hidden = m.loaded >= m.total; $("prog").value = m.loaded / m.total;
+        status(`Stahuji kNN-VC (jednou): ${(m.loaded / 1e6).toFixed(0)}/${(m.total / 1e6).toFixed(0)} MB`); }
+      else if (m.type === "ready") { $("prog").hidden = true; res(); }
+      else if (m.type === "error") { kwReady = null; kw.terminate(); rej(new Error("kNN-VC: " + m.error)); }
+      else { const w = kwWait.get(m.id); kwWait.delete(m.id); m.error ? w?.rej(new Error(m.error)) : w?.res(m); }
+    };
+    kw.postMessage({ type: "init", base: new URL(KNNVC_MODEL, location.href).href });
+  });
+}
+const kcall = (msg, transfer = []) => new Promise((res, rej) => { const id = ++kwSeq; kwWait.set(id, { res, rej }); kw.postMessage({ ...msg, id }, transfer); });
+// float16 storage for the cached features (half the IndexedDB space)
+const f16buf = new DataView(new ArrayBuffer(4));
+function toF16(a) { const o = new Uint16Array(a.length);
+  for (let i = 0; i < a.length; i++) { f16buf.setFloat32(0, a[i]); const x = f16buf.getUint32(0), sgn = (x >>> 16) & 0x8000, e = ((x >>> 23) & 0xff) - 112, m = x & 0x7fffff;
+    o[i] = e <= 0 ? sgn : e >= 31 ? sgn | 0x7c00 : sgn | (e << 10) | (m >>> 13); }
+  return o; }
+function fromF16(h, out, at) {
+  for (let i = 0; i < h.length; i++) { const v = h[i], sgn = v & 0x8000 ? -1 : 1, e = (v >>> 10) & 0x1f, m = v & 0x3ff;
+    out[at + i] = e === 0 ? sgn * m * 2 ** -24 : sgn * (1 + m / 1024) * 2 ** (e - 15); } }
+const to16k = async x => resampleSinc(x, SR, 16000);
+async function matchingSet() {   // the cleanest takes up to MATCH_MAX_MIN; features computed once per take and kept
+  await knnWorker();
+  const pool = [...usable()].sort((a, b) => (a.cer ?? 0.5) - (b.cer ?? 0.5)), chosen = []; let sec = 0;
+  for (const t of pool) { if (sec > MATCH_MAX_MIN * 60) break; chosen.push(t); sec += t.words.at(-1).e - t.words[0].s; }
+  let done = 0;
+  const todo = chosen.filter(t => t.knnV !== KNNV);
+  for (const t of todo) {
+    status(`kNN-VC: učím se tvůj hlas z nahrávek ${++done}/${todo.length}…`);
+    const r = await kcall({ type: "feats", wav: await to16k(seg(t.audio, t.words[0].s - 0.05, t.words.at(-1).e + 0.1)) });
+    t.knn = toF16(r.feats); t.knnN = r.n; t.knnV = KNNV; await dbPut(t);
+  }
+  const key = KNNV + ":" + chosen.map(t => t.id).join(",");
+  if (key !== matchKey) {
+    const N = chosen.reduce((a, t) => a + t.knnN, 0), M = new Float32Array(N * 1024); let at = 0;
+    for (const t of chosen) { fromF16(t.knn, M, at); at += t.knn.length; }
+    await kcall({ type: "setMatch", feats: M, n: N }, [M.buffer]); matchKey = key;
+  }
+  return { takes: chosen.length, min: sec / 60 };
+}
+async function knnConvert(x) {
+  await matchingSet();
+  const r = await kcall({ type: "convert", wav: await to16k(x) }), y = resampleSinc(r.wav, 16000, SR), g = rms(x) / (rms(y) + 1e-9);
+  for (let i = 0; i < y.length; i++) y[i] = Math.max(-1, Math.min(1, y[i] * g));   // keep Pocket's loudness
+  return y;
+}
+const knnOn = () => localStorage.knnvc !== "0";
+
 async function pocket(text) {
   text = spoken(text);
   const ref = reference();
   if (ref.length < SR * 3) throw new Error("Nejdřív nahraj aspoň pár vět (reference < 3 s).");
-  return pocketBrowser(text, ref, refTakes().takes.map(t => t.id).join(",") + ":" + ref.length);
+  const y = await pocketBrowser(text, ref, refTakes().takes.map(t => t.id).join(",") + ":" + ref.length);
+  if (!knnOn()) return y;
+  try { return await knnConvert(y); }
+  catch (e) { status("kNN-VC nejde (" + e.message + "), hraju Pocket bez převodu.", "bad"); return y; }
 }
 async function werOf(text, audio) {
   const t = (await transcribe(audio)).text.trim();
@@ -1092,6 +1163,8 @@ function showAlts(k) {
 $("synBtn").onclick = () => { synPins = {}; doSynth(); };
 $("joinF").checked = localStorage.joinF !== "0";
 $("oldEngine").checked = localStorage.engine === "word";
+$("knnvc").checked = knnOn();
+$("knnvc").onchange = () => { localStorage.knnvc = $("knnvc").checked ? "1" : "0"; };
 $("oldEngine").onchange = () => { localStorage.engine = $("oldEngine").checked ? "word" : "diphone"; synPins = {}; if ($("synText").value.trim()) doSynth(); };
 $("joinF").onchange = () => { localStorage.joinF = $("joinF").checked ? "1" : "0"; if ($("synText").value.trim()) doSynth(); };
 $("synText").onkeydown = e => e.key === "Enter" && $("synBtn").click();
@@ -1164,7 +1237,7 @@ $("setHome").onclick = () => { [$("promptsTa").value, $("testsTa").value] = PRES
 $("refPlay").onclick = () => play(reference());
 $("exp").onclick = () => {
   const data = { v: 1, prompts, tests, lex: localStorage.lex || "", votes: votes(), swaps: JSON.parse(localStorage.swaps || "[]"),
-    takes: takes.map(({ feat, ...t }) => ({ ...t, audio: b64(wav(t.audio)) })) };
+    takes: takes.map(({ feat, knn, knnN, ...t }) => ({ ...t, audio: b64(wav(t.audio)) })) };
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
   a.download = `tts-lab-${new Date().toISOString().slice(0, 10)}.json`; a.click();
 };
@@ -1199,7 +1272,7 @@ takes = await dbAll();
 for (const t of takes) if (t.state === "asr") t.state = "new";   // older versions
 (async () => { for (const t of takes.filter(t => t.g2pv !== G2PV && t.state !== "bad")) await align(t); })();   // new or older G2P
 renderRec();
-window.ttslab = { spoken, concatDiphones, concatWords, diphoneIndex, pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, subword, phoneIndex };  // for console/tests
+window.ttslab = { snap, fitPhones, correctBoundaries, resampleSinc, pocket, knnConvert, matchingSet, spoken, concatDiphones, concatWords, diphoneIndex, pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, subword, phoneIndex };  // for console/tests
 </script>
 </body>
 </html>
