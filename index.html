@@ -74,6 +74,7 @@
       <button class="b pri" id="synBtn">Syntetizovat</button>
       <button class="b" id="synRand">🎲 Testovací věta</button>
       <button class="b" id="pocketBtn">Pocket TTS</button>
+      <button class="b" id="pocketAgain" title="stejný text, jiné náhodné vzorkování">🎲 Jiná varianta</button>
     </div>
     <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="knnvc"> Pocket převést do mého hlasu (kNN-VC: každý kousek nahradí nejpodobnějším z tvých nahrávek; poprvé stáhne ~190 MB)</label>
     <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="joinF"> Cena spoje podle F0 + spektra (ARTIC); vypnuto = každý spoj stojí stejně</label>
@@ -852,12 +853,16 @@ function pocketWorker() {
     pw.postMessage({ type: "init", base: POCKET_MODEL });
   });
 }
+// Pocket samples, so each call sounds different. A seed from the sentence text (+ the variant the user picks with
+// "Jiná varianta") makes a sentence sound the same wherever it appears, and lets an unlucky take be re-rolled.
+let pocketVariant = 0;
+const seedOf = text => { let h = 2166136261 + pocketVariant * 7919; for (const c of text) h = Math.imul(h ^ c.codePointAt(0), 16777619); return h >>> 0; };
 async function pocketBrowser(text, ref, refKey) {
   await pocketWorker();
   const parts = [], gap = new Float32Array(Math.round(0.25 * SR));
   for (const sentence of text.split(/(?<=[.!?])\s+/).filter(Boolean)) {
     const id = ++pwSeq;
-    parts.push(await new Promise((res, rej) => { pwWait.set(id, { res, rej }); pw.postMessage({ type: "speak", id, text: sentence, ref, refKey }); }), gap);
+    parts.push(await new Promise((res, rej) => { pwWait.set(id, { res, rej }); pw.postMessage({ type: "speak", id, text: sentence, ref, refKey, seed: seedOf(sentence) }); }), gap);
   }
   parts.pop();
   const y = new Float32Array(parts.reduce((a, x) => a + x.length, 0)); let p = 0; for (const x of parts) { y.set(x, p); p += x.length; }
@@ -1010,7 +1015,7 @@ function showAltsDiphone(k) {
 }
 const showAlts = k => showAltsDiphone(k);
 // Buttons that start synthesis are disabled until it's done (Pocket + kNN-VC take seconds).
-const SYN_BTNS = ["synBtn", "synRand", "pocketBtn", "abGo"];
+const SYN_BTNS = ["synBtn", "synRand", "pocketBtn", "pocketAgain", "abGo"];
 async function busy(fn) {
   SYN_BTNS.forEach(id => $(id).disabled = true);
   try { return await fn(); } finally { SYN_BTNS.forEach(id => $(id).disabled = false); }
@@ -1033,9 +1038,10 @@ $("knnvc").onchange = () => { localStorage.knnvc = $("knnvc").checked ? "1" : "0
 $("joinF").onchange = () => { localStorage.joinF = $("joinF").checked ? "1" : "0"; if ($("synText").value.trim()) doSynth(); };
 $("synText").onkeydown = e => e.key === "Enter" && $("synBtn").click();
 $("synRand").onclick = () => busy(async () => { $("synText").value = tests[Math.floor(Math.random() * tests.length)]; synPins = {}; doSynth(); });
+$("pocketAgain").onclick = () => { pocketVariant++; $("pocketBtn").click(); };
 $("pocketBtn").onclick = () => busy(async () => {
   const text = $("synText").value.trim(); if (!text) return;
-  try { status("Pocket TTS generuje…"); const y = await pocket(text); play(y); offerSave(y, text, "pocket"); status(""); } catch (e) { status(e.message, "bad"); }
+  try { status("Pocket TTS generuje…"); const y = await pocket(text); play(y); offerSave(y, text, "pocket"); status(pocketVariant ? `Varianta ${pocketVariant + 1}` : ""); } catch (e) { status(e.message, "bad"); }
 });
 
 // ---------- A/B ----------
@@ -1137,7 +1143,7 @@ takes = await dbAll();
 for (const t of takes) if (t.state === "asr") t.state = "new";   // older versions
 (async () => { for (const t of takes.filter(t => t.g2pv !== G2PV && t.state !== "bad")) await align(t); })();   // new or older G2P
 renderRec();
-window.ttslab = { snap, fitPhones, correctBoundaries, resampleSinc, pocket, knnConvert, matchingSet, spoken, concatDiphones, diphoneIndex, pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, phoneIndex };  // for console/tests
+window.ttslab = { seedOf, setVariant: v => { pocketVariant = v; }, snap, fitPhones, correctBoundaries, resampleSinc, pocket, knnConvert, matchingSet, spoken, concatDiphones, diphoneIndex, pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, phoneIndex };  // for console/tests
 </script>
 </body>
 </html>

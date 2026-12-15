@@ -1,7 +1,7 @@
 // Pocket TTS Czech in the browser: a module worker around PocketTTS from github.com/thewh1teagle/pocket-tts-onnx
 // (CC-BY-4.0), fed with our Czech export (tools/export_pocket_cs.py). Built by build.sh into
 // ./pocket-worker.js. Messages: {type:"init", base} -> progress/ready;
-// {type:"speak", id, text, ref, refKey} -> {id, audio} (24 kHz Float32Array) or {id, error}.
+// {type:"speak", id, text, ref, refKey, seed} -> {id, audio} (24 kHz Float32Array) or {id, error}.
 import * as ort from "onnxruntime-web/wasm";
 import { PocketTTS } from "POCKET_SRC/tts.ts";
 
@@ -45,7 +45,8 @@ self.onmessage = async ({ data: m }: MessageEvent) => {
       if (!tts) throw new Error("model not loaded");
       if (m.ref && !voices.has(m.refKey)) voices.set(m.refKey, await tts.cloneVoice(m.ref, 20));
       const t0 = performance.now();   // m.voice: a built-in voice name instead of a clone
-      const audio = await tts.speak({ text: m.text, voice: m.voice ?? voices.get(m.refKey)!, temperature: 0.3 });
+      // m.seed: same sentence + seed = same audio (Pocket samples; without a seed every call sounds different)
+      const audio = await tts.speak({ text: m.text, voice: m.voice ?? voices.get(m.refKey)!, temperature: 0.3, seed: m.seed });
       post({ id: m.id, audio, ms: performance.now() - t0 }, [audio.buffer]);
     }
   } catch (e: any) { post({ id: m.id, type: m.type === "init" ? "error" : undefined, error: String(e?.message || e) }); }
