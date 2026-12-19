@@ -34,6 +34,7 @@
   .chip.sub { border:1px dashed #f0883e; color:#f0883e; }
   textarea, input[type=text], input[type=password] { width:100%; background:#0e1013; color:var(--fg); border:1px solid #444; border-radius:8px; padding:8px; font:inherit; }
   textarea { min-height:220px; }
+  textarea#synText { min-height:0; height:auto; resize:vertical; }
   .alt { display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid #333; gap:8px; }
   .take { border-top:1px solid #333; padding-top:8px; margin-top:8px; }
   progress { width:100%; }
@@ -110,7 +111,7 @@
 
 <section id="syn">
   <div class="card">
-    <input type="text" id="synText" placeholder="Napiš libovolný český text">
+    <textarea id="synText" rows="3" placeholder="Napiš libovolný český text (i víc vět nebo odstavců)"></textarea>
     <div class="seg" id="method">
       <label><input type="radio" name="method" value="concat">Z mých nahrávek</label>
       <label><input type="radio" name="method" value="pocket">Pocket TTS (neuronová)</label>
@@ -864,7 +865,8 @@ function concatDiphones(text, pins = {}) {
   return { engine: "diphone", toks, words, phrs, audio: renderDiphones(phrs) };
 }
 // Synthesis reads general text: numbers, dates, units, abbreviations, acronyms, loanwords -> words (normalize.js)
-const spoken = text => normalize(text, parseLexicon(localStorage.lex));
+// a line break without punctuation ends a sentence (lists, headings, one-sentence-per-line input)
+const spoken = text => normalize(text.replace(/([\p{L}\p{N}])[ \t]*\r?\n+/gu, "$1.\n"), parseLexicon(localStorage.lex));
 const concat = (text, pins) => { const said = spoken(text);
   return { ...concatDiphones(said, pins), said }; };
 
@@ -1115,7 +1117,7 @@ $("joinF").checked = localStorage.joinF !== "0";
 $("knnvc").checked = knnOn();
 $("knnvc").onchange = () => { localStorage.knnvc = $("knnvc").checked ? "1" : "0"; };
 $("joinF").onchange = () => { localStorage.joinF = $("joinF").checked ? "1" : "0"; if ($("synText").value.trim()) doSynth(); };
-$("synText").onkeydown = e => e.key === "Enter" && $("synBtn").click();
+$("synText").onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $("synBtn").click(); } };   // Enter = new line
 $("synRand").onclick = () => { $("synText").value = tests[Math.floor(Math.random() * tests.length)]; $("synBtn").click(); };
 $("pocketAgain").onclick = () => { pocketVariant++; $("synBtn").click(); };
 // ---------- favourites: text + method + variant + the audio itself, so they replay instantly
