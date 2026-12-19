@@ -37,6 +37,15 @@
   .alt { display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid #333; gap:8px; }
   .take { border-top:1px solid #333; padding-top:8px; margin-top:8px; }
   progress { width:100%; }
+  [hidden] { display:none !important; }   /* inline display styles must not beat the hidden attribute */
+  header button { white-space:nowrap; font-size:14px !important; padding:12px 2px !important; }
+  header button.help { flex:0 0 36px; color:var(--fg); }
+  dialog#help { max-width:640px; background:var(--card); color:var(--fg); border:1px solid #444; border-radius:12px; padding:16px; }
+  dialog#help::backdrop { background:#000a; }
+  dialog#help h3 { margin:14px 0 4px; } dialog#help p, dialog#help li { line-height:1.45; }
+  .seg { display:flex; gap:0; margin:8px 0; } .seg label { flex:1; text-align:center; padding:9px 6px; border:1px solid #444; cursor:pointer; background:#2a2e37; font-size:15px; }
+  .seg label:first-child { border-radius:8px 0 0 8px; } .seg label:last-child { border-radius:0 8px 8px 0; }
+  .seg input { display:none; } .seg label:has(input:checked) { background:var(--acc); color:#000; font-weight:600; border-color:var(--acc); }
 </style>
 </head>
 <body>
@@ -45,7 +54,33 @@
   <button data-tab="syn">🔊 Syntéza</button>
   <button data-tab="ab">⚖️ A/B</button>
   <button data-tab="data">💾 Data</button>
+  <button class="help" id="helpBtn" title="Nápověda">❓</button>
 </header>
+<dialog id="help">
+  <h2 style="margin-top:0">TTS lab: tvůj hlas v prohlížeči</h2>
+  <p>Appka se z tvých nahrávek naučí mluvit tvým hlasem a pak přečte libovolný český text. Všechno běží v tomhle
+    prohlížeči: nahrávky nikam neodcházejí (výjimkou je jen volitelná kontrola přes OpenAI s tvým klíčem).</p>
+  <h3>Proč nahrávat</h3>
+  <p>Syntéza potřebuje vzorky tvého hlasu. Věty jsou vybrané tak, aby co nejdřív pokryly všechny dvojice hlásek
+    (difony): prvních ~30 vět pokryje zhruba polovinu, 100 vět tři čtvrtiny. Čím víc nahraješ, tím méně střihů a tím
+    přirozenější výsledek. Stejné nahrávky slouží i jako vzor hlasu pro neuronovou metodu.</p>
+  <h3>Dvě metody syntézy</h3>
+  <ol>
+    <li><b>Z mých nahrávek (konkatenace).</b> Skládá řeč ze skutečných kousků tvých nahrávek. Zní přesně jako ty,
+      ale u slov, která v nahrávkách nemáš, jsou slyšet střihy. Funguje hned, nic nestahuje.</li>
+    <li><b>Pocket TTS (neuronová síť).</b> Model Pocket TTS řekne cokoli plynule; pak ho převod kNN-VC přiblíží tvému
+      hlasu tím, že každý kousek nahradí nejpodobnějším z tvých nahrávek. Plynulejší, ale hlas je „podobný“, ne úplně tvůj.
+      Poprvé stáhne ~400 MB modelů (potom je má v prohlížeči).</li>
+  </ol>
+  <h3>Jak postupovat</h3>
+  <ol>
+    <li><b>🎙️ Nahrávání:</b> přečti větu nahlas, ■ Stop, počkej na ✓ a appka přejde na další. Když ukáže ⚠, poslechni si slova a případně nahraj znovu.</li>
+    <li><b>🔊 Syntéza:</b> napiš text, vyber metodu, ▶. Povedené věty si ulož mezi ⭐ oblíbené.</li>
+    <li><b>⚖️ A/B:</b> naslepo porovnej obě metody.</li>
+    <li><b>💾 Data:</b> občas udělej export, nahrávky jsou jen v tomhle prohlížeči.</li>
+  </ol>
+  <div class="row" style="justify-content:flex-end"><button class="b pri" id="helpClose">Rozumím</button></div>
+</dialog>
 <main>
 <div id="status" class="mut"></div>
 <progress id="prog" hidden></progress>
@@ -69,21 +104,31 @@
 
 <section id="syn">
   <div class="card">
-    <input type="text" id="synText" placeholder="Věta ze slov, která už máš nahraná">
-    <div class="row" style="margin-top:8px">
-      <button class="b pri" id="synBtn">Syntetizovat</button>
-      <button class="b" id="synRand">🎲 Testovací věta</button>
-      <button class="b" id="pocketBtn">Pocket TTS</button>
-      <button class="b" id="pocketAgain" title="stejný text, jiné náhodné vzorkování">🎲 Jiná varianta</button>
+    <input type="text" id="synText" placeholder="Napiš libovolný český text">
+    <div class="seg" id="method">
+      <label><input type="radio" name="method" value="concat">Z mých nahrávek</label>
+      <label><input type="radio" name="method" value="pocket">Pocket TTS (neuronová)</label>
     </div>
-    <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="knnvc"> Pocket převést do mého hlasu (kNN-VC: každý kousek nahradí nejpodobnějším z tvých nahrávek; poprvé stáhne ~190 MB)</label>
-    <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="joinF"> Cena spoje podle F0 + spektra (ARTIC); vypnuto = každý spoj stojí stejně</label>
-    <p class="mut">Klepni na slovo: uvidíš, z čeho je složené, a můžeš vynutit celé slovo z jiné nahrávky. Zelený okraj = navazuje na předchozí slovo bez střihu. Oranžové = složené z víc úseků (difony a delší kusy).</p>
+    <p class="mut only-concat">Skládá kousky tvých skutečných nahrávek: zní jako ty, u nenahraných slov jsou slyšet střihy.</p>
+    <p class="mut only-pocket">Neuronový model, plynulý; převod kNN-VC ho přiblíží tvému hlasu. Poprvé stáhne ~400 MB.</p>
+    <div class="row" style="margin-top:8px">
+      <button class="b pri" id="synBtn">▶ Syntetizovat</button>
+      <button class="b" id="synRand">🎲 Testovací věta</button>
+      <button class="b only-pocket" id="pocketAgain" title="stejný text, jiné náhodné vzorkování">🎲 Jiná varianta</button>
+    </div>
+    <label class="mut only-pocket" style="display:block;margin-top:6px"><input type="checkbox" id="knnvc"> Převést do mého hlasu (kNN-VC)</label>
+    <details class="only-concat" style="margin-top:6px"><summary class="mut">Pokročilé</summary>
+      <label class="mut" style="display:block;margin-top:6px"><input type="checkbox" id="joinF"> Cena spoje podle F0 + spektra (ARTIC); vypnuto = každý spoj stojí stejně</label>
+    </details>
+    <p class="mut only-concat">Klepni na slovo: uvidíš, z čeho je složené, a můžeš vynutit celé slovo z jiné nahrávky. Zelený okraj = navazuje na předchozí slovo bez střihu. Oranžové = složené z víc úseků.</p>
     <div id="chips"></div>
     <div id="alts"></div>
     <div id="sources"></div>
     <div id="synOut" class="mut"></div>
-    <div class="row" style="margin-top:6px"><button class="b" id="saveWav" hidden>💾 Uložit zvuk</button></div>
+    <div class="row" style="margin-top:6px"><button class="b" id="saveWav" hidden>💾 Uložit zvuk</button><button class="b" id="favAdd" hidden>⭐ Do oblíbených</button></div>
+  </div>
+  <div class="card"><b>⭐ Oblíbené věty</b> <span class="mut">(zvuk se ukládá, přehraje se hned; ↻ vygeneruje znovu z aktuálních nahrávek)</span>
+    <div id="favs"></div>
   </div>
 </section>
 
@@ -212,20 +257,25 @@ const status = (t, cls = "") => { $("status").textContent = t; $("status").class
 
 // ---------- IndexedDB (one store of takes; audio kept as Float32Array @ SR) ----------
 const dbp = new Promise((res, rej) => {
-  const r = indexedDB.open("ttslab", 1);
-  r.onupgradeneeded = () => r.result.createObjectStore("takes", { keyPath: "id" });
+  const r = indexedDB.open("ttslab", 2);
+  r.onupgradeneeded = () => { const db = r.result;   // v2: favourite sentences with their audio
+    if (!db.objectStoreNames.contains("takes")) db.createObjectStore("takes", { keyPath: "id" });
+    if (!db.objectStoreNames.contains("favs")) db.createObjectStore("favs", { keyPath: "id" }); };
   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
 });
-async function tx(mode, fn) {
+async function tx(mode, fn, store = "takes") {
   const db = await dbp;
   return new Promise((res, rej) => {
-    const t = db.transaction("takes", mode), s = t.objectStore("takes"), r = fn(s);
+    const t = db.transaction(store, mode), s = t.objectStore(store), r = fn(s);
     t.oncomplete = () => res(r?.result); t.onerror = () => rej(t.error);
   });
 }
 const dbAll = () => tx("readonly", s => s.getAll());
 const dbPut = take => tx("readwrite", s => s.put(take));
 const dbDel = id => tx("readwrite", s => s.delete(id));
+const favAll = () => tx("readonly", s => s.getAll(), "favs");
+const favPut = f => tx("readwrite", s => s.put(f), "favs");
+const favDel = id => tx("readwrite", s => s.delete(id), "favs");
 
 // ---------- audio helpers ----------
 // Windowed-sinc resampler (Hann, 16 zero crossings). OfflineAudioContext resampling was too crude: it cancelled
@@ -1015,34 +1065,74 @@ function showAltsDiphone(k) {
 }
 const showAlts = k => showAltsDiphone(k);
 // Buttons that start synthesis are disabled until it's done (Pocket + kNN-VC take seconds).
-const SYN_BTNS = ["synBtn", "synRand", "pocketBtn", "pocketAgain", "abGo"];
+const SYN_BTNS = ["synBtn", "synRand", "pocketAgain", "abGo"];
 async function busy(fn) {
   SYN_BTNS.forEach(id => $(id).disabled = true);
   try { return await fn(); } finally { SYN_BTNS.forEach(id => $(id).disabled = false); }
 }
 // The last synthesized audio can be saved as a WAV.
 let lastAudio = null;
+const fileName = (kind, text) => `${kind}-${text.slice(0, 40).replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "")}.wav`;
 function offerSave(audio, text, kind) {
-  lastAudio = { audio, name: `${kind}-${text.slice(0, 40).replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "")}.wav` };
-  $("saveWav").hidden = false; $("saveWav").textContent = `💾 Uložit zvuk (${kind === "pocket" ? "Pocket" : "konkatenace"})`;
+  lastAudio = { audio, text, kind, name: fileName(kind, text) };
+  $("saveWav").hidden = false; $("saveWav").textContent = `💾 Uložit zvuk (${kind === "pocket" ? "Pocket" : "z nahrávek"})`;
+  $("favAdd").hidden = false;
 }
 $("saveWav").onclick = () => {
   if (!lastAudio) return;
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([wav(lastAudio.audio)], { type: "audio/wav" }));
   a.download = lastAudio.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 };
-$("synBtn").onclick = () => busy(async () => { synPins = {}; doSynth(); });
+const method = () => localStorage.synMethod === "pocket" ? "pocket" : "concat";
+function applyMethod() {
+  document.querySelector(`input[name=method][value=${method()}]`).checked = true;
+  document.querySelectorAll(".only-concat").forEach(e => e.hidden = method() !== "concat");
+  document.querySelectorAll(".only-pocket").forEach(e => e.hidden = method() !== "pocket");
+  for (const id of ["chips", "alts", "sources"]) $(id).hidden = method() !== "concat";
+}
+document.querySelectorAll("input[name=method]").forEach(r => r.onchange = () => { localStorage.synMethod = r.value; applyMethod(); });
+// one entry point for both methods; plays the result and offers save / favourite
+async function synthesize(text, m = method()) {
+  if (m === "pocket") {
+    status("Pocket TTS generuje…"); const y = await pocket(text); play(y); offerSave(y, text, "pocket");
+    status(pocketVariant ? `Varianta ${pocketVariant + 1}` : ""); return y;
+  }
+  synPins = {}; doSynth(); return synLast.audio;
+}
+$("synBtn").onclick = () => busy(async () => { const text = $("synText").value.trim(); if (!text) return;
+  try { await synthesize(text); } catch (e) { status(e.message, "bad"); } });
 $("joinF").checked = localStorage.joinF !== "0";
 $("knnvc").checked = knnOn();
 $("knnvc").onchange = () => { localStorage.knnvc = $("knnvc").checked ? "1" : "0"; };
 $("joinF").onchange = () => { localStorage.joinF = $("joinF").checked ? "1" : "0"; if ($("synText").value.trim()) doSynth(); };
 $("synText").onkeydown = e => e.key === "Enter" && $("synBtn").click();
-$("synRand").onclick = () => busy(async () => { $("synText").value = tests[Math.floor(Math.random() * tests.length)]; synPins = {}; doSynth(); });
-$("pocketAgain").onclick = () => { pocketVariant++; $("pocketBtn").click(); };
-$("pocketBtn").onclick = () => busy(async () => {
-  const text = $("synText").value.trim(); if (!text) return;
-  try { status("Pocket TTS generuje…"); const y = await pocket(text); play(y); offerSave(y, text, "pocket"); status(pocketVariant ? `Varianta ${pocketVariant + 1}` : ""); } catch (e) { status(e.message, "bad"); }
-});
+$("synRand").onclick = () => { $("synText").value = tests[Math.floor(Math.random() * tests.length)]; $("synBtn").click(); };
+$("pocketAgain").onclick = () => { pocketVariant++; $("synBtn").click(); };
+// ---------- favourites: text + method + variant + the audio itself, so they replay instantly
+const METHOD_NAME = { concat: "z nahrávek", pocket: "Pocket" };
+$("favAdd").onclick = async () => {
+  if (!lastAudio) return;
+  await favPut({ id: Date.now() + "", text: lastAudio.text, method: lastAudio.kind === "pocket" ? "pocket" : "concat",
+    variant: pocketVariant, knnvc: knnOn(), audio: lastAudio.audio, made: Date.now() });
+  status("Uloženo do oblíbených ⭐", "ok"); renderFavs();
+};
+async function renderFavs() {
+  const list = (await favAll()).sort((a, b) => b.made - a.made), box = $("favs"); box.innerHTML = list.length ? "" : `<p class="mut">Zatím nic. Po syntéze dej ⭐ Do oblíbených.</p>`;
+  for (const f of list) {
+    const d = document.createElement("div"); d.className = "alt";
+    d.innerHTML = `<span>${f.text} <span class="mut">· ${METHOD_NAME[f.method]}${f.method === "pocket" && f.variant ? ` · varianta ${f.variant + 1}` : ""} · ${(f.audio.length / SR).toFixed(1)} s</span></span>
+      <span class="row"><button class="b">▶</button><button class="b">💾</button><button class="b" title="vygenerovat znovu">↻</button><button class="b">🗑</button></span>`;
+    const [pb, sb, rb, db] = d.querySelectorAll("button");
+    pb.onclick = () => play(f.audio);
+    sb.onclick = () => { lastAudio = { audio: f.audio, text: f.text, kind: f.method, name: fileName(f.method, f.text) }; $("saveWav").click(); };
+    rb.onclick = () => busy(async () => {
+      $("synText").value = f.text; localStorage.synMethod = f.method; applyMethod(); pocketVariant = f.variant || 0;
+      try { f.audio = await synthesize(f.text, f.method); f.made = Date.now(); await favPut(f); renderFavs(); status("Oblíbená věta vygenerována znovu.", "ok"); }
+      catch (e) { status(e.message, "bad"); } });
+    db.onclick = async () => { if (confirm("Smazat z oblíbených?")) { await favDel(f.id); renderFavs(); } };
+    box.append(d);
+  }
+}
 
 // ---------- A/B ----------
 const votes = () => JSON.parse(localStorage.votes || "[]");
@@ -1140,12 +1230,18 @@ $("wipe").onclick = async () => {
 };
 
 // ---------- tabs ----------
-document.querySelectorAll("header button").forEach(b => b.onclick = () => {
-  document.querySelectorAll("header button, section").forEach(x => x.classList.remove("on"));
+document.querySelectorAll("header button[data-tab]").forEach(b => b.onclick = () => {
+  document.querySelectorAll("header button[data-tab], section").forEach(x => x.classList.remove("on"));
   b.classList.add("on"); $(b.dataset.tab).classList.add("on"); status("");
   if (b.dataset.tab === "data") renderData();
   if (b.dataset.tab === "ab") renderTally();
+  if (b.dataset.tab === "syn") renderFavs();
 });
+$("helpBtn").onclick = () => $("help").showModal();
+$("helpClose").onclick = () => { $("help").close(); localStorage.helpSeen = "1"; };
+$("help").onclick = e => { if (e.target === $("help")) $("help").close(); };
+applyMethod();
+if (!localStorage.helpSeen) $("help").showModal();   // first visit
 
 takes = await dbAll();
 // takes stuck in "asr" (page closed mid-check) get re-checked
