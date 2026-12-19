@@ -136,7 +136,7 @@
     <b>Záloha</b> <span class="mut">Nahrávky jsou jen v tomhle prohlížeči.</span>
     <div class="row" style="margin-top:8px">
       <button class="b" id="exp">⬇ Export</button>
-      <label class="b">⬆ Import<input type="file" id="imp" accept=".json" hidden></label>
+      <label class="b">⬆ Import<input type="file" id="imp" accept="application/json,.json,text/plain,application/octet-stream" hidden></label>
       <button class="b" id="wipe">Smazat vše</button>
     </div>
   </div>
@@ -904,7 +904,7 @@ async function matchingSet() {   // the cleanest takes up to MATCH_MAX_MIN; feat
   const pool = [...usable()].sort((a, b) => (a.cer ?? 0.5) - (b.cer ?? 0.5)), chosen = []; let sec = 0;
   for (const t of pool) { if (sec > MATCH_MAX_MIN * 60) break; chosen.push(t); sec += t.words.at(-1).e - t.words[0].s; }
   let done = 0;
-  const todo = chosen.filter(t => t.knnV !== KNNV);
+  const todo = chosen.filter(t => t.knnV !== KNNV || !t.knn);
   for (const t of todo) {
     status(`kNN-VC: učím se tvůj hlas z nahrávek ${++done}/${todo.length}…`);
     const r = await kcall({ type: "feats", wav: await to16k(seg(t.audio, t.words[0].s - 0.05, t.words.at(-1).e + 0.1)) });
@@ -1108,15 +1108,24 @@ $("setHome").onclick = () => { [$("promptsTa").value, $("testsTa").value] = PRES
 $("refPlay").onclick = () => play(reference());
 $("exp").onclick = () => {
   const data = { v: 1, prompts, tests, lex: localStorage.lex || "", votes: votes(), swaps: JSON.parse(localStorage.swaps || "[]"),
-    takes: takes.map(({ feat, knn, knnN, ...t }) => ({ ...t, audio: b64(wav(t.audio)) })) };
+    takes: takes.map(({ feat, knn, knnN, knnV, ...t }) => ({ ...t, audio: b64(wav(t.audio)) })) };   // derived caches are recomputed
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
   a.download = `tts-lab-${new Date().toISOString().slice(0, 10)}.json`; a.click();
 };
 $("imp").onchange = async e => {
   const f = e.target.files[0]; e.target.value = ""; if (!f) return;
   try {
+    status(`Načítám ${f.name} (${(f.size / 1e6).toFixed(0)} MB)…`);
     const d = JSON.parse(await f.text());
-    for (const t of d.takes) { t.audio = await decode(unb64(t.audio).buffer); await dbPut(t); }
+    if (!Array.isArray(d.takes)) throw new Error("to není export z TTS labu (chybí takes)");
+    let i = 0;
+    for (const t of d.takes) {
+      status(`Importuji ${++i}/${d.takes.length}… (nezavírej stránku)`);
+      t.audio = await decode(unb64(t.audio).buffer);
+      delete t.knn; delete t.knnN; delete t.knnV;                 // kNN-VC features: recomputed on first use
+      if (t.phones && t.words) t.feat = feats(t.audio);            // join-cost features: the export leaves them out
+      await dbPut(t);
+    }
     if (d.prompts) { prompts = d.prompts; localStorage.prompts = prompts.join("\n"); }
     if (d.tests) { tests = d.tests; localStorage.tests = tests.join("\n"); }
     if (d.votes) localStorage.votes = JSON.stringify(d.votes);
@@ -1141,6 +1150,7 @@ document.querySelectorAll("header button").forEach(b => b.onclick = () => {
 takes = await dbAll();
 // takes stuck in "asr" (page closed mid-check) get re-checked
 for (const t of takes) if (t.state === "asr") t.state = "new";   // older versions
+for (const t of takes) if (t.phones && !t.feat) { t.feat = feats(t.audio); dbPut(t); }   // imported by an older version
 (async () => { for (const t of takes.filter(t => t.g2pv !== G2PV && t.state !== "bad")) await align(t); })();   // new or older G2P
 renderRec();
 window.ttslab = { seedOf, setVariant: v => { pocketVariant = v; }, snap, fitPhones, correctBoundaries, resampleSinc, pocket, knnConvert, matchingSet, spoken, concatDiphones, diphoneIndex, pocketBrowser, reference, joinZ, outliers, feats, addTake, concat, pocket, transcribe, forcedAlign, check, takes: () => takes, tokens, cerOf, phoneIndex };  // for console/tests
