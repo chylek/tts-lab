@@ -37,7 +37,14 @@
   .alt { display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid #333; gap:8px; }
   .take { border-top:1px solid #333; padding-top:8px; margin-top:8px; }
   progress { width:100%; }
-  [hidden] { display:none !important; }   /* inline display styles must not beat the hidden attribute */
+  [hidden] { display:none !important; }
+  #toast { position:fixed; left:50%; bottom:max(12px, env(safe-area-inset-bottom)); transform:translateX(-50%); z-index:10;
+    width:min(680px, calc(100% - 24px)); background:#262a33f2; border:1px solid #444; border-radius:10px; padding:10px 14px;
+    box-shadow:0 4px 18px #0008; }
+  #toast:not(:has(#status:not(:empty))):not(:has(#prog:not([hidden]))) { display:none; }
+  #toast #status { color:var(--fg); } #toast #status.ok { color:var(--ok); } #toast #status.bad { color:var(--bad); }
+  #toast progress { width:100%; margin-top:6px; }
+  main { padding-bottom:90px; }   /* room so the toast never covers the last buttons */   /* inline display styles must not beat the hidden attribute */
   header button { white-space:nowrap; font-size:14px !important; padding:12px 2px !important; }
   header button.help { flex:0 0 36px; color:var(--fg); }
   dialog#help { max-width:640px; background:var(--card); color:var(--fg); border:1px solid #444; border-radius:12px; padding:16px; }
@@ -82,8 +89,7 @@
   <div class="row" style="justify-content:flex-end"><button class="b pri" id="helpClose">Rozumím</button></div>
 </dialog>
 <main>
-<div id="status" class="mut"></div>
-<progress id="prog" hidden></progress>
+<div id="toast"><div id="status" class="mut"></div><progress id="prog" hidden></progress></div>
 
 <section id="rec" class="on">
   <div class="card">
@@ -170,7 +176,7 @@
   <div class="card">
     <b>Pocket TTS</b>
     <p class="mut">Běží v prohlížeči: poprvé stáhne ~213 MB, pak je v cache. Pocket TTS (Kyutai, CC-BY 4.0), český model vvolhejn/pocket-tts-czech (CC-BY 4.0), ONNX port a runtime
-      thewh1teagle/pocket-tts-onnx (CC-BY 4.0). Klon hlasu z ~15 s tvých nahrávek.</p>
+      thewh1teagle/pocket-tts-onnx (CC-BY 4.0). Klon hlasu z ~12–20 s tvých nejčistších nahrávek (viz níž).</p>
   </div>
   <div class="card">
     <b>Reference pro Pocket TTS</b>
@@ -253,7 +259,11 @@ function fitPhone() {
 }
 fitPhone(); addEventListener("resize", fitPhone);
 
-const status = (t, cls = "") => { $("status").textContent = t; $("status").className = "mut " + cls; };
+// Status toast (floating at the bottom): success messages fade after 5 s, errors stay until the next message or a tap.
+let statusTimer;
+const status = (t, cls = "") => { $("status").textContent = t; $("status").className = "mut " + cls; clearTimeout(statusTimer);
+  if (cls === "ok") statusTimer = setTimeout(() => { if ($("status").textContent === t) $("status").textContent = ""; }, 5000); };
+$("status").onclick = () => { $("status").textContent = ""; };
 
 // ---------- IndexedDB (one store of takes; audio kept as Float32Array @ SR) ----------
 const dbp = new Promise((res, rej) => {
@@ -1196,8 +1206,9 @@ $("saveP").onclick = () => { prompts = lines($("promptsTa").value); tests = line
 $("setCov").onclick = () => { [$("promptsTa").value, $("testsTa").value] = PRESETS.cov; };
 $("setHome").onclick = () => { [$("promptsTa").value, $("testsTa").value] = PRESETS.home; };
 $("refPlay").onclick = () => play(reference());
-$("exp").onclick = () => {
-  const data = { v: 1, prompts, tests, lex: localStorage.lex || "", votes: votes(), swaps: JSON.parse(localStorage.swaps || "[]"),
+$("exp").onclick = async () => {
+  const favs = (await favAll()).map(f => ({ ...f, audio: b64(wav(f.audio)) }));
+  const data = { v: 1, prompts, tests, lex: localStorage.lex || "", votes: votes(), swaps: JSON.parse(localStorage.swaps || "[]"), favs,
     takes: takes.map(({ feat, knn, knnN, knnV, ...t }) => ({ ...t, audio: b64(wav(t.audio)) })) };   // derived caches are recomputed
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
   a.download = `tts-lab-${new Date().toISOString().slice(0, 10)}.json`; a.click();
@@ -1221,7 +1232,9 @@ $("imp").onchange = async e => {
     if (d.votes) localStorage.votes = JSON.stringify(d.votes);
     if (d.swaps) localStorage.swaps = JSON.stringify(d.swaps);
     if (d.lex) localStorage.lex = d.lex;
-    takes = await dbAll(); renderRec(); renderData(); status(`Importováno ${d.takes.length} nahrávek.`, "ok");
+    for (const f of d.favs || []) { status("Importuji oblíbené…"); f.audio = await decode(unb64(f.audio).buffer); await favPut(f); }
+    takes = await dbAll(); renderRec(); renderData(); renderFavs();
+    status(`Importováno ${d.takes.length} nahrávek${d.favs?.length ? ` a ${d.favs.length} oblíbených` : ""}.`, "ok");
   } catch (err) { status("Import selhal: " + err.message, "bad"); }
 };
 $("wipe").onclick = async () => {
